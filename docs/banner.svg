@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="200" viewBox="0 0 880 200" role="img" aria-label="Legion Vitals — live hardware telemetry for the Legion 5">
+  <!--
+    Hand-written rather than exported, so it stays a reviewable text file and
+    matches the dashboard's palette exactly. Everything uses presentation
+    attributes and generic font families: GitHub strips <style> blocks and will
+    not load a webfont, so anything relying on either renders wrong for readers.
+  -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#181C2A"/>
+      <stop offset="1" stop-color="#0B0D14"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7DF0FF"/>
+      <stop offset="1" stop-color="#E879F9"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="200" rx="18" fill="url(#bg)"/>
+  <rect x="0.5" y="0.5" width="879" height="199" rx="18" fill="none" stroke="#94E9FF" stroke-opacity="0.18"/>
+
+  <!-- icon tile: the same die + heartbeat the app ships as its icon -->
+  <g transform="translate(44,52)">
+    <rect width="96" height="96" rx="24" fill="#0E1220" stroke="#22D3EE" stroke-opacity="0.35"/>
+    <rect x="22" y="22" width="52" height="52" rx="8" fill="#0C1E2C" fill-opacity="0.6" stroke="#22D3EE" stroke-width="2.6"/>
+    <g fill="#22D3EE" fill-opacity="0.75">
+      <rect x="31" y="14" width="4.5" height="8" rx="2"/><rect x="45.5" y="14" width="4.5" height="8" rx="2"/><rect x="60" y="14" width="4.5" height="8" rx="2"/>
+      <rect x="31" y="74" width="4.5" height="8" rx="2"/><rect x="45.5" y="74" width="4.5" height="8" rx="2"/><rect x="60" y="74" width="4.5" height="8" rx="2"/>
+      <rect x="14" y="31" width="8" height="4.5" rx="2"/><rect x="14" y="45.5" width="8" height="4.5" rx="2"/><rect x="14" y="60" width="8" height="4.5" rx="2"/>
+      <rect x="74" y="31" width="8" height="4.5" rx="2"/><rect x="74" y="45.5" width="8" height="4.5" rx="2"/><rect x="74" y="60" width="8" height="4.5" rx="2"/>
+    </g>
+    <polyline points="27,48 34,48 39,41 44,55 50,25 56,71 61,48 70,48"
+              fill="none" stroke="url(#pulse)" stroke-width="5.5"
+              stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="50" cy="25" r="5" fill="#F0FDFF"/>
+  </g>
+
+  <text x="176" y="88" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" fill="url(#title)" letter-spacing="1.5">LEGION VITALS</text>
+  <text x="178" y="120" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="17" fill="#8891A8">Live hardware telemetry for my Legion 5 — temps, fans, power, GPU.</text>
+
+  <!-- headline cost figures: the whole point of the thing -->
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <rect x="178" y="136" width="150" height="30" rx="8" fill="#34D399" fill-opacity="0.10" stroke="#34D399" stroke-opacity="0.35"/>
+    <text x="192" y="156" font-size="13" fill="#34D399" font-weight="600">0.01% CPU in tray</text>
+
+    <rect x="338" y="136" width="132" height="30" rx="8" fill="#22D3EE" fill-opacity="0.10" stroke="#22D3EE" stroke-opacity="0.35"/>
+    <text x="352" y="156" font-size="13" fill="#22D3EE" font-weight="600">19 MB resident</text>
+
+    <rect x="480" y="136" width="138" height="30" rx="8" fill="#FBBF24" fill-opacity="0.10" stroke="#FBBF24" stroke-opacity="0.35"/>
+    <text x="494" y="156" font-size="13" fill="#FBBF24" font-weight="600">no admin needed</text>
+  </g>
+</svg>

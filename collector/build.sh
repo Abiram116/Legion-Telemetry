@@ -12,7 +12,7 @@ OUT_DIR="$HERE/bin"
 mkdir -p "$OUT_DIR"
 
 CSC='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-SOURCES=(Program.cs Json.cs Pdh.cs Nvml.cs Cpu.cs Battery.cs Sensors.cs SysInfo.cs)
+SOURCES=(Program.cs Json.cs Pdh.cs Nvml.cs Cpu.cs Battery.cs Sensors.cs SysInfo.cs Efficiency.cs AssemblyInfo.cs)
 
 # csc.exe is a Windows binary, so every path it sees must be a Windows path.
 win_out="$(wslpath -w "$OUT_DIR/legion-collector.exe")"
@@ -31,5 +31,7 @@ powershell.exe -NoProfile -NonInteractive -Command "
      $(printf "'%s' " "${win_srcs[@]}")
   exit \$LASTEXITCODE
 "
+
+cp -f "$HERE/App.config" "$OUT_DIR/legion-collector.exe.config"
 
 echo "==> built $OUT_DIR/legion-collector.exe"

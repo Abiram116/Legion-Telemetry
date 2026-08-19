@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="300" viewBox="0 0 880 300" role="img" aria-label="Measured cost: 0.01% CPU and 19 MB in the tray, 0.46% CPU and 120 MB with the dashboard open">
+  <!--
+    Hand-written rather than exported so it stays reviewable in a diff, and uses
+    only presentation attributes and generic font families: GitHub strips <style>
+    blocks and will not load a webfont.
+  -->
+  <defs>
+    <linearGradient id="mbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#161A27"/>
+      <stop offset="1" stop-color="#0B0D14"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="300" rx="16" fill="url(#mbg)"/>
+  <rect x="0.5" y="0.5" width="879" height="299" rx="16" fill="none" stroke="#94E9FF" stroke-opacity="0.15"/>
+
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="32" y="42" font-size="17" font-weight="700" fill="#E6E8F0" letter-spacing="0.6">MEASURED COST</text>
+    <text x="32" y="64" font-size="12.5" fill="#6B728A">Legion 5 15AKP10 · Ryzen AI 7 350 (16 threads). CPU is % of the whole machine, averaged over 40 s. Memory is working set, app + collector combined.</text>
+
+    <!-- ================= tray ================= -->
+    <rect x="32" y="88" width="396" height="176" rx="12" fill="#0E1220" stroke="#34D399" stroke-opacity="0.30"/>
+    <rect x="52" y="106" width="108" height="24" rx="6" fill="#34D399" fill-opacity="0.14"/>
+    <text x="64" y="123" font-size="12.5" font-weight="700" fill="#34D399" letter-spacing="0.8">IN THE TRAY</text>
+    <text x="172" y="123" font-size="11.5" fill="#6B728A">where it lives most of the time</text>
+
+    <text x="52" y="186" font-size="52" font-weight="700" fill="#34D399">0.01</text>
+    <text x="152" y="186" font-size="17" fill="#8891A8">% CPU</text>
+    <text x="252" y="186" font-size="52" font-weight="700" fill="#22D3EE">19</text>
+    <text x="308" y="186" font-size="17" fill="#8891A8">MB</text>
+
+    <rect x="52" y="212" width="356" height="8" rx="4" fill="#232736"/>
+    <rect x="52" y="212" width="6" height="8" rx="4" fill="#34D399"/>
+    <text x="52" y="242" font-size="11.5" fill="#6B728A">5 s sampling · only the sensors the icon shows</text>
+    <text x="52" y="258" font-size="11.5" fill="#6B728A">background priority · EcoQoS · efficiency cores</text>
+
+    <!-- ================= dashboard ================= -->
+    <rect x="452" y="88" width="396" height="176" rx="12" fill="#0E1220" stroke="#22D3EE" stroke-opacity="0.30"/>
+    <rect x="472" y="106" width="150" height="24" rx="6" fill="#22D3EE" fill-opacity="0.14"/>
+    <text x="484" y="123" font-size="12.5" font-weight="700" fill="#22D3EE" letter-spacing="0.8">DASHBOARD OPEN</text>
+    <text x="634" y="123" font-size="11.5" fill="#6B728A">while you watch it</text>
+
+    <text x="472" y="186" font-size="52" font-weight="700" fill="#22D3EE">0.46</text>
+    <text x="578" y="186" font-size="17" fill="#8891A8">% CPU</text>
+    <text x="674" y="186" font-size="52" font-weight="700" fill="#A78BFA">120</text>
+    <text x="768" y="186" font-size="17" fill="#8891A8">MB</text>
+
+    <rect x="472" y="212" width="356" height="8" rx="4" fill="#232736"/>
+    <rect x="472" y="212" width="274" height="8" rx="4" fill="#22D3EE"/>
+    <text x="472" y="242" font-size="11.5" fill="#6B728A">1 s sampling · every sensor · charts and process list</text>
+    <text x="472" y="258" font-size="11.5" fill="#6B728A">full speed on purpose — you are looking at it</text>
+
+    <text x="32" y="284" font-size="11.5" fill="#6B728A">Bars are drawn against a 0.6% budget. Closing the window is not a pause: the collector is retuned live, so cost falls back to the left column within seconds.</text>
+  </g>
+</svg>

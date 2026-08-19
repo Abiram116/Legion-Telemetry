@@ -349,10 +349,13 @@ fn draw_header(
         .as_ref()
         .and_then(|i| i.board_model.clone())
         .unwrap_or_default();
-    let title = if model.is_empty() {
+    // board_model now carries the marketing name ("Legion 5 15AKP10") rather than
+    // Lenovo's machine-type code ("83F1"), so prefixing "LEGION 5" would say it
+    // twice.
+    let title = if model.is_empty() || model == "N/A" {
         "LEGION 5".to_string()
     } else {
-        format!("LEGION 5 · {model}")
+        model.to_uppercase()
     };
 
     // A filled banner rather than bare text: it anchors the top of the screen and

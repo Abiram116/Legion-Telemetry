@@ -70,6 +70,30 @@ namespace LegionCollector
         private static readonly Inventory _inv = new Inventory();
         private static volatile bool _running = true;
 
+        // Live cadence, adjustable at runtime via the stdin control channel. The
+        // desktop app drops this right down while its window is hidden, since a
+        // tray icon showing one temperature does not need per-second data; that
+        // turns idle cost into a fraction of the visible-dashboard cost.
+        private static volatile int _intervalMs = 1000;
+        private static volatile int _slowMs = 3000;
+
+        // Lite mode: gather only what a tray icon can display (CPU temp and load,
+        // fan RPM, battery). Everything expensive is skipped -- the GPU Engine PDH
+        // set alone carries ~300 instances, and enumerating every process costs more
+        // than all the other sensors combined. Toggled by the desktop app when its
+        // window is hidden.
+        private static volatile bool _lite;
+        // Set false when the front-end is not rendering a process list, so the
+        // enumeration is skipped even while the window is open.
+        private static volatile bool _wantProcs = true;
+
+        // Tray mode: stricter than lite. Lite still emits the full frame shape
+        // with the expensive fields blank; tray emits a handful of fields and
+        // nothing else, so the front-end can skip real JSON parsing entirely.
+        // See BuildFrame for the payload and why it matters.
+        private static volatile bool _tray;
+        private static int _trayTicks;
+
         private static int Main(string[] args)
         {
             int intervalMs = 1000;
@@ -92,6 +116,11 @@ namespace LegionCollector
             }
             if (intervalMs < 100) intervalMs = 100;
             if (slowEveryMs < 500) slowEveryMs = 500;
+
+            // EcoQoS and the efficiency-core preference are applied by the "tray"
+            // control command rather than here, mirroring the front-end: both
+            // trade wall time for power, which is right when nothing is on screen
+            // and wrong when a dashboard is displaying this process's own cost.
 
             var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             stdout.AutoFlush = true;
@@ -125,9 +154,19 @@ namespace LegionCollector
                 invThread.IsBackground = true;
                 invThread.Start();
 
-                var slowThread = new Thread(delegate() { SlowLoop(slowEveryMs); });
+                _intervalMs = intervalMs;
+                _slowMs = slowEveryMs;
+
+                var slowThread = new Thread(SlowLoop);
                 slowThread.IsBackground = true;
                 slowThread.Start();
+
+                // Control channel. Only the desktop app writes to it; the terminal
+                // UI leaves stdin closed, in which case ReadLine returns null
+                // immediately and this thread simply retires.
+                var ctlThread = new Thread(ControlLoop);
+                ctlThread.IsBackground = true;
+                ctlThread.Start();
 
                 var sw = new Stopwatch();
                 // Prime once so the first emitted frame already has valid rates.
@@ -137,10 +176,19 @@ namespace LegionCollector
                 {
                     sw.Restart();
 
-                    pdh.Collect();
+                    bool lite = _lite;
+                    // PDH and NVML are the costly half of a tick; neither feeds
+                    // anything the tray can show.
+                    if (!lite)
+                    {
+                        pdh.Collect();
+                        if (useNvml) nvml.Poll();
+                    }
                     cpu.Sample();
-                    batt.Poll();
-                    if (useNvml) nvml.Poll();
+                    // The battery IOCTL is only worth its cost if something will
+                    // render the result. The tray tooltip does not show charge,
+                    // so in tray mode this is pure waste every single tick.
+                    if (!_tray) batt.Poll();
 
                     try
                     {
@@ -149,7 +197,14 @@ namespace LegionCollector
                     catch (IOException) { break; }      // TUI closed the pipe
                     catch (ObjectDisposedException) { break; }
 
-                    int rest = intervalMs - (int)sw.ElapsedMilliseconds;
+                    // The PDH buffers and process-enumeration arrays the visible
+                    // path allocated stay resident long after the dashboard is
+                    // hidden. Nothing will read them again until it reopens, so
+                    // hand the pages back periodically rather than only once on
+                    // the transition into tray mode.
+                    if (_tray && (++_trayTicks % 40) == 0) Efficiency.TrimWorkingSet();
+
+                    int rest = _intervalMs - (int)sw.ElapsedMilliseconds;
                     if (rest > 0) Thread.Sleep(rest);
                 }
             }
@@ -277,14 +332,63 @@ namespace LegionCollector
         private static readonly LenovoHelper _helper = new LenovoHelper();
         private static int _slowRound;
 
-        private static void SlowLoop(int periodMs)
+        private static void SlowLoop()
         {
             while (_running)
             {
                 try { RunSlowOnce(); }
                 catch (Exception) { }
-                Thread.Sleep(periodMs);
+                Thread.Sleep(_slowMs);
             }
+        }
+
+        /// <summary>Reads simple commands from stdin so a front-end can retune the
+        /// cadence without a restart:
+        ///
+        ///   interval &lt;ms&gt;   fast-loop period
+        ///   slow &lt;ms&gt;       WMI/sensor thread period
+        ///
+        /// This exists so the desktop app can drop to a lazy cadence when its
+        /// window is hidden. Bounds are clamped rather than trusted: a zero would
+        /// spin the fast loop, and there is no reason to accept it.</summary>
+        private static void ControlLoop()
+        {
+            try
+            {
+                string line;
+                while (_running && (line = Console.In.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    int sp = line.IndexOf(' ');
+                    if (sp <= 0) continue;
+                    string cmd = line.Substring(0, sp);
+                    int v;
+                    if (!int.TryParse(line.Substring(sp + 1).Trim(),
+                            NumberStyles.Integer, CultureInfo.InvariantCulture, out v))
+                        continue;
+
+                    if (cmd == "interval" && v >= 100 && v <= 60000) _intervalMs = v;
+                    else if (cmd == "slow" && v >= 500 && v <= 120000) _slowMs = v;
+                    else if (cmd == "lite") _lite = v != 0;
+                    else if (cmd == "procs") _wantProcs = v != 0;
+                    // Tray implies lite: there is no combination where the caller
+                    // wants the stripped-down frame but the expensive gathering.
+                    else if (cmd == "tray")
+                    {
+                        _tray = v != 0;
+                        if (v != 0) _lite = true;
+                        // Follow the front-end down: while the dashboard is
+                        // hidden neither process has anything time-sensitive to
+                        // do, so both go to background priority, EcoQoS and the
+                        // efficiency cores together.
+                        Efficiency.SetBackgroundMode(_tray);
+                        Efficiency.SetEcoQoS(_tray);
+                        if (_tray) { Efficiency.PreferEfficiencyCores(); Efficiency.TrimWorkingSet(); }
+                        else Efficiency.ClearEfficiencyCorePreference();
+                    }
+                }
+            }
+            catch (Exception) { }
         }
 
         private static void RunSlowOnce()
@@ -297,7 +401,12 @@ namespace LegionCollector
 
             TriggerLenovoHelper();
             _lhm.Refresh();
-            _tz.Refresh();
+            // ACPI thermal zones come from a WMI query, which is the most
+            // expensive single call on this thread. It is only ever a fallback
+            // for the CPU temperature, so in tray mode it is skipped outright
+            // whenever LibreHardwareMonitor already produced a real reading --
+            // the number it would supply would be discarded anyway.
+            if (!_tray || !_lhm.CpuTempC.HasValue) _tz.Refresh();
             _helper.Refresh();
 
             var s = new SlowSnapshot();
@@ -351,10 +460,22 @@ namespace LegionCollector
             s.SsdPowerOnHours = _helper.SsdPowerOnHours;
             s.SsdTempC = _lhm.SsdTempC.HasValue ? _lhm.SsdTempC : _helper.SsdTempC;
 
-            s.Volumes = SysInfo.ReadVolumes();
-            // More than the panel usually shows, so a taller terminal fills its
-            // process list instead of leaving dead space.
-            s.TopProcs = SysInfo.TopProcesses(16);
+            // Volumes are cheap but pointless when nothing shows them. Process
+            // enumeration walks every process on the machine and is by far the most
+            // expensive call here, so it is gated on the front-end actually
+            // rendering a list.
+            if (_lite)
+            {
+                s.Volumes = new List<VolumeInfo>();
+                s.TopProcs = new List<ProcInfo>();
+            }
+            else
+            {
+                s.Volumes = SysInfo.ReadVolumes();
+                // More than the panel usually shows, so a tall window fills its
+                // process list instead of leaving dead space.
+                s.TopProcs = _wantProcs ? SysInfo.TopProcesses(28) : new List<ProcInfo>();
+            }
 
             _slow = s;
         }
@@ -585,8 +706,38 @@ namespace LegionCollector
             J.Reset();
             J.Obj();
 
+            // --- tray frame: the whole point is that it is tiny ----------------
+            // A hidden dashboard renders one number in a 16px icon and a
+            // three-line tooltip. Emitting the full ~4 KB frame for that meant
+            // the front-end ran a general-purpose JSON deserializer over
+            // per-core arrays, process lists and a hardware inventory several
+            // times a minute, purely to throw all of it away. This path emits
+            // only the fields the tray can display, flat and unnested, which the
+            // app reads with an allocation-free scanner (see app/FastJson.cs).
+            //
+            // Battery is deliberately absent: the tooltip no longer shows charge,
+            // so BatteryMonitor.Poll() is skipped entirely in the fast loop and
+            // there is nothing to report.
+            if (_tray)
+            {
+                J.Put("t", UnixMs());
+                J.Put("tray", true);
+                J.Put("lite", true);
+                J.Put("cpu_load", cpu.Total, 1);
+                J.PutN("cpu_die_temp_c", slow.CpuDieTempC, 1);
+                J.PutN("cpu_skin_temp_c", slow.SkinTempC, 1);
+                J.Put("cpu_temp_source", slow.TempSource);
+                if (slow.Fans.Count > 0) J.Put("fan_rpm", slow.Fans[0].Value, 0);
+                J.EndObj();
+                return J.ToString();
+            }
+
             J.Put("t", UnixMs());
+            J.Put("tray", false);
             J.Put("pdh_primed", pdh.Primed);
+            // Tells the front-end that absent fields are skipped-for-cost rather
+            // than unreadable, so it does not render them as failed sensors.
+            J.Put("lite", _lite);
 
             // --- CPU ---
             J.Put("cpu_load", cpu.Total, 1);
@@ -610,8 +761,12 @@ namespace LegionCollector
             J.Put("uptime_sec", SysInfo.UptimeSeconds());
 
             // --- GPUs ---
-            List<GpuAdapter> adapters = AggregateGpu(pdh);
-            GpuAdapter igpu = PickIgpu(adapters, nvml, useNvml);
+            // In lite mode PDH is not collected at all, so aggregating the ~300
+            // GPU Engine instances would just re-chew a stale buffer for a value
+            // nothing displays.
+            bool liteNow = _lite;
+            List<GpuAdapter> adapters = liteNow ? new List<GpuAdapter>() : AggregateGpu(pdh);
+            GpuAdapter igpu = liteNow ? null : PickIgpu(adapters, nvml, useNvml);
             if (igpu != null)
             {
                 J.Put("igpu_load_pct", igpu.Util3d, 1);
@@ -673,11 +828,24 @@ namespace LegionCollector
             J.Put("batt_chemistry", batt.Chemistry);
 
             // --- throughput ---
-            J.Put("net_rx_bps", pdh.Has("net_recv") ? SumExcludingLoopback(pdh, "net_recv") : 0, 0);
-            J.Put("net_tx_bps", pdh.Has("net_sent") ? SumExcludingLoopback(pdh, "net_sent") : 0, 0);
-            J.Put("disk_read_bps", pdh.Sum("disk_read"), 0);
-            J.Put("disk_write_bps", pdh.Sum("disk_write"), 0);
-            J.Put("disk_active_pct", Math.Min(100.0, pdh.Sum("disk_active")), 1);
+            if (liteNow)
+            {
+                // Same reasoning as the GPU block: no fresh PDH data, nothing
+                // rendering it.
+                J.PutN("net_rx_bps", (double?)null, 0);
+                J.PutN("net_tx_bps", (double?)null, 0);
+                J.PutN("disk_read_bps", (double?)null, 0);
+                J.PutN("disk_write_bps", (double?)null, 0);
+                J.PutN("disk_active_pct", (double?)null, 1);
+            }
+            else
+            {
+                J.Put("net_rx_bps", pdh.Has("net_recv") ? SumExcludingLoopback(pdh, "net_recv") : 0, 0);
+                J.Put("net_tx_bps", pdh.Has("net_sent") ? SumExcludingLoopback(pdh, "net_sent") : 0, 0);
+                J.Put("disk_read_bps", pdh.Sum("disk_read"), 0);
+                J.Put("disk_write_bps", pdh.Sum("disk_write"), 0);
+                J.Put("disk_active_pct", Math.Min(100.0, pdh.Sum("disk_active")), 1);
+            }
 
             // --- Lenovo / thermal extras ---
             J.Put("helper_available", slow.HelperAvailable);

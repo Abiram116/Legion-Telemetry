@@ -306,8 +306,17 @@ namespace LegionCollector
         {
             string v = First("Win32_BIOS", "SMBIOSBIOSVersion", @"root\CIMV2");
             if (v != null) BiosVersion = v;
-            string m = First("Win32_ComputerSystem", "Model", @"root\CIMV2");
-            if (m != null) BoardModel = m;
+
+            // Win32_ComputerSystem.Model is Lenovo's machine-type code ("83F1"),
+            // which means nothing to a human. SystemFamily carries the marketing
+            // name ("Legion 5 15AKP10"); fall back through the product version and
+            // only then to the code.
+            string m = First("Win32_ComputerSystem", "SystemFamily", @"root\CIMV2");
+            if (string.IsNullOrEmpty(m) || m.Trim().Length == 0)
+                m = First("Win32_ComputerSystemProduct", "Version", @"root\CIMV2");
+            if (string.IsNullOrEmpty(m) || m.Trim().Length == 0)
+                m = First("Win32_ComputerSystem", "Model", @"root\CIMV2");
+            if (!string.IsNullOrEmpty(m)) BoardModel = m.Trim();
         }
 
         private void LoadGpus()
