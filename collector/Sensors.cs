@@ -21,23 +21,67 @@ using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Net;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace LegionCollector
 {
+    /// <summary>One poll's worth of LibreHardwareMonitor readings, plus when it
+    /// was taken. Published as a whole so a reader never sees half of one poll
+    /// and half of the next.</summary>
+    internal sealed class LhmData
+    {
+        public double? CpuTempC, CpuPackageW, CpuMaxClockMhz;
+        public double? IgpuTempC, IgpuLoadPct, IgpuPowerW, IgpuClockMhz;
+        public double? DgpuTempC, DgpuHotspotC;
+        public double? SsdTempC, RamDimmTempC;
+        public readonly List<KeyValuePair<string, double>> Fans =
+            new List<KeyValuePair<string, double>>();
+        public readonly List<double> CoreClocks = new List<double>();
+        public DateTime StampUtc;
+    }
+
     /// <summary>Reads LibreHardwareMonitor's Remote Web Server (JSON over HTTP).
     /// Entirely optional — everything degrades gracefully when it is not running
-    /// or the web server is not enabled.</summary>
+    /// or the web server is not enabled.
+    ///
+    /// The HTTP call happens on its own thread, never on the caller's. Polling
+    /// inline meant a LibreHardwareMonitor that was slow, starting up, or being
+    /// shut down held the sensor thread for up to the full timeout, which stalled
+    /// every OTHER sensor behind it and delayed the very fallback that exists for
+    /// exactly that case. Now the sensor thread only ever reads the last
+    /// published result: if that result is stale the source is reported
+    /// unavailable immediately and the EC/ACPI fallback engages on the same tick.</summary>
     internal sealed class LhmSensors
     {
-        private const string Url = "http://localhost:8085/data.json";
+        /// <summary>Where LibreHardwareMonitor's Remote Web Server is listening.
+        /// 8085 is its default, but the port is user-configurable in LHM itself,
+        /// so this is overridable with --lhm-url rather than hardcoded.</summary>
+        private string _url = "http://localhost:8085/data.json";
+        public void SetUrl(string url)
+        {
+            if (!string.IsNullOrEmpty(url)) _url = url;
+        }
 
-        // A slow-thread tick already budgets for WMI calls that can take longer
-        // than this, and a hung request must never be allowed to stall every other
-        // sensor read behind it.
         private const int TimeoutMs = 800;
 
+        /// <summary>How old a poll may be and still count as live. Generous
+        /// enough to survive one missed poll at the slowest cadence, tight
+        /// enough that a dead LibreHardwareMonitor is noticed promptly.</summary>
+        private static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(20);
+
         private readonly JavaScriptSerializer _ser = new JavaScriptSerializer();
+        private volatile LhmData _published;
+        private Thread _poller;
+        private volatile bool _stop;
+
+        /// <summary>Poll period, tracked to the collector's own cadence so tray
+        /// mode does not keep polling once a second.</summary>
+        private volatile int _pollMs = 2000;
+        public void SetPollInterval(int ms)
+        {
+            _pollMs = ms < 1000 ? 1000 : (ms > 30000 ? 30000 : ms);
+        }
 
         public bool Available { get; private set; }
 
@@ -52,13 +96,52 @@ namespace LegionCollector
             new List<KeyValuePair<string, double>>();
         public readonly List<double> CoreClocks = new List<double>();
 
-        /// <summary>Kept for API compatibility with the WMI-era code; the web
-        /// server is checked fresh on every Refresh() so there is nothing to
-        /// re-probe.</summary>
-        public void Rescan() { }
+        /// <summary>Start the background poller. Safe to call repeatedly.</summary>
+        public void Rescan()
+        {
+            if (_poller != null) return;
+            _poller = new Thread(PollLoop);
+            _poller.IsBackground = true;
+            _poller.Start();
+        }
 
+        public void Stop() { _stop = true; }
+
+        private void PollLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    Dictionary<string, object> root = FetchTree();
+                    if (root != null)
+                    {
+                        var data = new LhmData();
+                        Walk(root, data);
+                        data.StampUtc = DateTime.UtcNow;
+                        _published = data;
+                    }
+                    else
+                    {
+                        // Not running, or the web server is off. Drop the old
+                        // reading rather than letting it age out slowly -- the
+                        // fallback should engage now, not in twenty seconds.
+                        _published = null;
+                    }
+                }
+                catch (Exception) { _published = null; }
+
+                for (int slept = 0; slept < _pollMs && !_stop; slept += 200)
+                    Thread.Sleep(200);
+            }
+        }
+
+        /// <summary>Copy the last published poll into the fields the frame
+        /// builder reads. Never blocks.</summary>
         public void Refresh()
         {
+            Rescan();   // first call starts the poller
+
             CpuTempC = CpuPackageW = CpuMaxClockMhz = null;
             IgpuTempC = IgpuLoadPct = IgpuPowerW = IgpuClockMhz = null;
             DgpuTempC = DgpuHotspotC = null;
@@ -66,10 +149,20 @@ namespace LegionCollector
             Fans.Clear();
             CoreClocks.Clear();
 
-            Dictionary<string, object> root = FetchTree();
-            if (root == null) { Available = false; return; }
+            LhmData d = _published;
+            if (d == null || DateTime.UtcNow - d.StampUtc > StaleAfter)
+            {
+                Available = false;
+                return;
+            }
 
-            Walk(root);
+            CpuTempC = d.CpuTempC; CpuPackageW = d.CpuPackageW; CpuMaxClockMhz = d.CpuMaxClockMhz;
+            IgpuTempC = d.IgpuTempC; IgpuLoadPct = d.IgpuLoadPct;
+            IgpuPowerW = d.IgpuPowerW; IgpuClockMhz = d.IgpuClockMhz;
+            DgpuTempC = d.DgpuTempC; DgpuHotspotC = d.DgpuHotspotC;
+            SsdTempC = d.SsdTempC; RamDimmTempC = d.RamDimmTempC;
+            Fans.AddRange(d.Fans);
+            CoreClocks.AddRange(d.CoreClocks);
             Available = true;
         }
 
@@ -77,11 +170,21 @@ namespace LegionCollector
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create(Url);
+                var req = (HttpWebRequest)WebRequest.Create(_url);
                 req.Method = "GET";
                 req.Timeout = TimeoutMs;
                 req.ReadWriteTimeout = TimeoutMs;
                 req.KeepAlive = false; // one-shot poll; no benefit to a persistent connection
+                // No proxy, explicitly. Left unset, .NET runs WPAD auto-discovery
+                // on the first request of the process -- a DNS/DHCP lookup that can
+                // block for seconds, and is retried after it expires. For a request
+                // to 127.0.0.1 that is pure latency, and it was enough to stall this
+                // thread past its own timeout and leave the whole frame stale.
+                req.Proxy = null;
+                // Nagle costs a round-trip of delay on a small local request, and
+                // Expect: 100-continue adds another handshake for no reason here.
+                req.ServicePoint.Expect100Continue = false;
+                req.ServicePoint.UseNagleAlgorithm = false;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var stream = resp.GetResponseStream())
                 using (var reader = new StreamReader(stream))
@@ -105,7 +208,7 @@ namespace LegionCollector
         /// scheme matches LHM's WMI-era Identifier field, so the classification
         /// logic below is unchanged from the WMI version — only how the tree is
         /// walked and how each node's fields are read is different.</summary>
-        private void Walk(Dictionary<string, object> node)
+        private void Walk(Dictionary<string, object> node, LhmData o)
         {
             string text = GetStr(node, "Text") ?? "";
             string id = GetStr(node, "SensorId") ?? GetStr(node, "HardwareId") ?? "";
@@ -135,13 +238,13 @@ namespace LegionCollector
                                || text.Equals("CPU Cores", StringComparison.OrdinalIgnoreCase)))
                     {
                         // Prefer the hottest qualifying CPU sensor.
-                        if (!CpuTempC.HasValue || v.Value > CpuTempC.Value) CpuTempC = v;
+                        if (!o.CpuTempC.HasValue || v.Value > o.CpuTempC.Value) o.CpuTempC = v;
                     }
-                    else if (isAmdGpu) { if (!IgpuTempC.HasValue || v.Value > IgpuTempC.Value) IgpuTempC = v; }
+                    else if (isAmdGpu) { if (!o.IgpuTempC.HasValue || v.Value > o.IgpuTempC.Value) o.IgpuTempC = v; }
                     else if (isNvGpu)
                     {
-                        if (text.IndexOf("Hot", StringComparison.OrdinalIgnoreCase) >= 0) DgpuHotspotC = v;
-                        else if (!DgpuTempC.HasValue || v.Value > DgpuTempC.Value) DgpuTempC = v;
+                        if (text.IndexOf("Hot", StringComparison.OrdinalIgnoreCase) >= 0) o.DgpuHotspotC = v;
+                        else if (!o.DgpuTempC.HasValue || v.Value > o.DgpuTempC.Value) o.DgpuTempC = v;
                     }
                     else if (id.IndexOf("/nvme/", StringComparison.OrdinalIgnoreCase) >= 0
                           || id.IndexOf("/hdd/", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -164,7 +267,7 @@ namespace LegionCollector
                         if (!isThreshold)
                         {
                             bool isComposite = text.IndexOf("Composite", StringComparison.OrdinalIgnoreCase) >= 0;
-                            if (isComposite || !SsdTempC.HasValue) SsdTempC = v;
+                            if (isComposite || !o.SsdTempC.HasValue) o.SsdTempC = v;
                         }
                     }
                     else if (id.IndexOf("/memory/dimm/", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -178,23 +281,23 @@ namespace LegionCollector
                         // sensor itself, not a temperature to report.
                         if (text.StartsWith("DIMM #", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (!RamDimmTempC.HasValue || v.Value > RamDimmTempC.Value)
-                                RamDimmTempC = v;
+                            if (!o.RamDimmTempC.HasValue || v.Value > o.RamDimmTempC.Value)
+                                o.RamDimmTempC = v;
                         }
                     }
                 }
                 else if (isPower)
                 {
                     if (isCpu && text.IndexOf("Package", StringComparison.OrdinalIgnoreCase) >= 0)
-                        CpuPackageW = v;
-                    else if (isAmdGpu) IgpuPowerW = v;
+                        o.CpuPackageW = v;
+                    else if (isAmdGpu) o.IgpuPowerW = v;
                 }
                 else if (isClock)
                 {
                     if (isCpu && text.IndexOf("Core", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        CoreClocks.Add(v.Value);
-                        if (!CpuMaxClockMhz.HasValue || v.Value > CpuMaxClockMhz.Value) CpuMaxClockMhz = v;
+                        o.CoreClocks.Add(v.Value);
+                        if (!o.CpuMaxClockMhz.HasValue || v.Value > o.CpuMaxClockMhz.Value) o.CpuMaxClockMhz = v;
                     }
                     else if (isAmdGpu && text.Equals("GPU Core", StringComparison.OrdinalIgnoreCase))
                     {
@@ -202,18 +305,18 @@ namespace LegionCollector
                         // clocks on the same identifier prefix; matching the exact
                         // label rather than a substring keeps this to the one
                         // figure people mean by "GPU clock".
-                        IgpuClockMhz = v;
+                        o.IgpuClockMhz = v;
                     }
                 }
                 else if (isLoad)
                 {
                     if (isAmdGpu && text.IndexOf("Core", StringComparison.OrdinalIgnoreCase) >= 0)
-                        IgpuLoadPct = v;
+                        o.IgpuLoadPct = v;
                 }
                 else if (isFan && id.IndexOf("/fan/", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    if (v.Value > 0 || Fans.Count < 4)
-                        Fans.Add(new KeyValuePair<string, double>(text, v.Value));
+                    if (v.Value > 0 || o.Fans.Count < 4)
+                        o.Fans.Add(new KeyValuePair<string, double>(text, v.Value));
                 }
             }
 
@@ -226,7 +329,7 @@ namespace LegionCollector
                     foreach (object child in children)
                     {
                         var childDict = child as Dictionary<string, object>;
-                        if (childDict != null) Walk(childDict);
+                        if (childDict != null) Walk(childDict, o);
                     }
                 }
             }

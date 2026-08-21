@@ -145,24 +145,42 @@ namespace LegionApp
             Throttle(_window.Visible);
         }
 
+        private int _trimming;
+
+        /// <summary>Compact the heap and hand the pages back to Windows.
+        ///
+        /// Runs on a background thread, never on the UI thread. A blocking
+        /// gen-2 collection with LOH compaction can take hundreds of
+        /// milliseconds, and this used to be called straight from the frame
+        /// handler -- which is a message-pump callback -- so every trim froze the
+        /// window for exactly as long as the collection took. That was the
+        /// "sometimes it hangs".
+        ///
+        /// The interlock matters because trims are triggered on a timer as well
+        /// as on hide: two overlapping full collections would serialise on the GC
+        /// lock and stall the very thread that is trying to stay responsive.</summary>
         private void TrimMemory()
         {
-            // Compact before trimming. EmptyWorkingSet only evicts pages; if the
-            // managed heap is still holding a frame's worth of dead objects those
-            // pages get faulted straight back in. Collecting first (with a
-            // one-shot LOH compaction, since the chart buffers live there) means
-            // what we hand back is genuinely free.
-            try
+            if (Interlocked.CompareExchange(ref _trimming, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-            }
-            catch (Exception) { }
-            Efficiency.TrimWorkingSet();
-            try { _feed.TrimCollectorMemory(); }
-            catch (Exception) { }
+                try
+                {
+                    // EmptyWorkingSet only evicts pages; if the managed heap is
+                    // still holding a frame's worth of dead objects those pages
+                    // fault straight back in. Collect first so what we release is
+                    // genuinely free. LOH compaction because the chart ring
+                    // buffers live there.
+                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    Efficiency.TrimWorkingSet();
+                    _feed.TrimCollectorMemory();
+                }
+                catch (Exception) { }
+                finally { Interlocked.Exchange(ref _trimming, 0); }
+            });
         }
 
         private void Throttle(bool visible)
@@ -224,16 +242,15 @@ namespace LegionApp
 
     internal static class Program
     {
-        [DllImport("user32.dll")]
-        private static extern bool SetProcessDPIAware();
-
         [STAThread]
         private static int Main(string[] args)
         {
-            // Must precede any window creation. Without it Windows bitmap-stretches
-            // the whole UI on a high-DPI display and every custom-painted edge goes
-            // soft.
-            try { SetProcessDPIAware(); } catch (Exception) { }
+            // DPI awareness is declared in LegionVitals.exe.manifest (PerMonitorV2)
+            // rather than set here. The old SetProcessDPIAware() call was SYSTEM
+            // awareness, which pins the scale factor to whatever the primary
+            // monitor had at startup and lets Windows bitmap-stretch the window on
+            // any display that differs -- the reason the dashboard looked soft on a
+            // laptop panel next to a desktop monitor.
 
             // Note there is no EcoQoS / CPU-set call here: both are applied and
             // withdrawn by AppContext_.Throttle as the window is hidden and

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!--
+    PER-MONITOR DPI
+
+    The app used to call SetProcessDPIAware(), which is SYSTEM DPI awareness: the
+    scale factor is captured once at startup from the primary monitor and then
+    assumed to apply everywhere. On a single-display machine that is fine. Move
+    the window to a second display with different scaling (a 15" laptop panel
+    next to a 27" desktop monitor, say) and Windows cannot re-render, so it
+    bitmap-stretches the window instead. Text and every custom-painted edge go
+    soft, which reads as "low resolution" even though nothing about the
+    resolution changed.
+
+    PerMonitorV2 instead tells Windows this process will redraw itself at the new
+    scale, so it sends WM_DPICHANGED and does no stretching. Dashboard.OnDpiChanged
+    is what honours that: it rebuilds the fonts and re-picks the window size.
+
+    Declared here rather than by calling SetProcessDpiAwarenessContext() because
+    the manifest is applied before the process starts, which is the only way to be
+    certain nothing has already cached a DPI. The supportedOS entries are not
+    decoration: PerMonitorV2 is ignored unless the manifest declares Windows 10
+    support, and without them GetVersionEx also reports Windows 8 (see
+    tools/probe-lhm.md for where that cost us a day).
+  -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <!-- Windows 8.1 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <!-- Windows 8 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+      <!-- Windows 7 -->
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+    </application>
+  </compatibility>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!-- dpiAware is the pre-Windows-10 spelling; both are given so older
+           builds fall back to per monitor v1 rather than to system awareness. -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>

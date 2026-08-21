@@ -111,6 +111,7 @@ namespace LegionCollector
                     int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out intervalMs);
                 else if (a == "--slow-ms" && i + 1 < args.Length)
                     int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out slowEveryMs);
+                else if (a == "--lhm-url" && i + 1 < args.Length) _lhm.SetUrl(args[++i]);
                 else if (a == "--bench") bench = true;
                 else if (a == "--help" || a == "-h") { PrintHelp(); return 0; }
             }
@@ -309,6 +310,8 @@ namespace LegionCollector
             Console.WriteLine("  --once             emit a single merged JSON object and exit");
             Console.WriteLine("  --interval-ms N    fast-loop period (default 1000, min 100)");
             Console.WriteLine("  --slow-ms N        WMI/sensor thread period (default 3000)");
+            Console.WriteLine("  --lhm-url URL      LibreHardwareMonitor web server (default");
+            Console.WriteLine("                     http://localhost:8085/data.json)");
             Console.WriteLine("  --no-nvml          never touch nvml.dll (keeps the dGPU parked)");
             Console.WriteLine();
             Console.WriteLine("Streams one compact JSON object per line on stdout.");
@@ -395,9 +398,11 @@ namespace LegionCollector
         {
             _slowRound++;
 
-            // Re-probe for LibreHardwareMonitor every ~10 rounds so it can be started
-            // after the collector and still get picked up.
-            if (!_lhm.Available && _slowRound % 10 == 1) _lhm.Rescan();
+            // The LHM poller runs on its own thread; keep its cadence in step with
+            // this one so tray mode is not still polling every two seconds. It
+            // picks up a LibreHardwareMonitor started after the collector on its
+            // own, so there is no re-probe to schedule here any more.
+            _lhm.SetPollInterval(_slowMs);
 
             TriggerLenovoHelper();
             _lhm.Refresh();

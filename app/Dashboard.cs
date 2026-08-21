@@ -53,8 +53,7 @@ namespace LegionApp
             // panels whose content is a fixed number of rows left large gaps. Picking
             // one size per screen from a tested ladder means the layout only ever has
             // to be correct at sizes it was actually designed for.
-            Size target = PickWindowSize(DeviceDpi / 96f);
-            ClientSize = target;
+            ClientSize = PickWindowSize(DeviceDpi / 96f, Screen.PrimaryScreen);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             SizeGripStyle = SizeGripStyle.Hide;
@@ -102,33 +101,53 @@ namespace LegionApp
         /// 150-200% on the laptop panel), so working in logical units means the
         /// laptop naturally lands on a smaller rung with physically larger text
         /// rather than a dense, unreadable one.</summary>
-        private static Size PickWindowSize(float dpiScale)
+        /// <summary>Size the window for the display it is actually on.
+        ///
+        /// This used to read Screen.PrimaryScreen unconditionally, which is wrong
+        /// the moment a second display exists: opening on a 15" laptop panel would
+        /// size the window for a 27" desktop monitor's working area and overflow
+        /// the screen it was actually on.</summary>
+        private static Size PickWindowSize(float dpiScale, Screen screen)
         {
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            // Logical sizes; the first three engage the three-column grid.
-            Size[] logical = new Size[] {
-                new Size(1700, 960),
-                new Size(1560, 910),
-                new Size(1450, 870),
-                new Size(1240, 830),
-                new Size(1080, 760),
-                new Size(960,  700),
-                new Size(880,  650),
-            };
-            // Leave room for the title bar and some breathing space at the edges.
-            int maxW = (int)(wa.Width * 0.94);
-            int maxH = (int)(wa.Height * 0.90);
+            Rectangle wa = (screen ?? Screen.PrimaryScreen).WorkingArea;
 
-            for (int i = 0; i < logical.Length; i++)
-            {
-                int w = (int)Math.Round(logical[i].Width * dpiScale);
-                int h = (int)Math.Round(logical[i].Height * dpiScale);
-                if (w <= maxW && h <= maxH) return new Size(w, h);
-            }
-            // Smaller than every rung (a very small or very high-DPI panel): fit the
-            // working area rather than opening something that will not fit on screen.
-            return new Size(Math.Min((int)(880 * dpiScale), maxW),
-                            Math.Min((int)(650 * dpiScale), maxH));
+            // Take a proportion of the display rather than the largest rung of a
+            // fixed ladder. The ladder was tuned on one 2560x1440 monitor and
+            // behaved badly everywhere else: on a smaller panel it dropped a whole
+            // step and left a wide margin, and on a larger one it stopped growing
+            // at 1700 logical px and sat marooned in the middle of the screen.
+            //
+            // A proportion of the display, then clamped into a band. The
+            // proportion is what makes it adapt; the upper clamp is what keeps it
+            // a compact, medium-sized window instead of a near-fullscreen one on a
+            // large monitor. 1700x960 logical is the widest the layout gains
+            // anything from -- past that the three columns only stretch.
+            int w = (int)Math.Round(wa.Width * 0.78);
+            int h = (int)Math.Round(wa.Height * 0.78);
+
+            // Below these the panels genuinely cannot be laid out; the layout code
+            // drops to two columns and then one, but there is a floor past which
+            // rows start clipping. Expressed in logical units so the floor means
+            // the same physical size at any scaling.
+            int minW = (int)Math.Round(820 * dpiScale);
+            int minH = (int)Math.Round(620 * dpiScale);
+
+            // Past roughly this width the three columns stop gaining anything and
+            // just stretch, so cap it and let the extra screen stay as desktop.
+            int maxW = (int)Math.Round(1700 * dpiScale);
+            int maxH = (int)Math.Round(960 * dpiScale);
+
+            if (w > maxW) w = maxW;
+            if (h > maxH) h = maxH;
+            if (w < minW) w = minW;
+            if (h < minH) h = minH;
+
+            // Never larger than the screen it is opening on, whatever the clamps
+            // above worked out -- a small high-DPI panel can have a minimum that
+            // exceeds its own working area, and overflowing is worse than dense.
+            if (w > wa.Width) w = wa.Width;
+            if (h > wa.Height) h = wa.Height;
+            return new Size(w, h);
         }
 
         private void BuildFonts()
@@ -264,6 +283,7 @@ namespace LegionApp
             return sb.ToString();
         }
 
+
         /// <summary>The product mark: one ECG beat, in the same proportions the
         /// icon generator uses (app/make-icon.ps1), inked onto whatever chip
         /// rectangle it is handed.</summary>
@@ -300,9 +320,37 @@ namespace LegionApp
             // of ~5, so a value change costs roughly 4 repaints rather than the
             // ~10 the old 33 ms / 0.42 pairing needed. Motion still reads as
             // smooth because it is short, not because it is dense.
-            bool moving = _ease.Step(0.55);
+            bool moving = _ease.Step(0.72);
             Invalidate();
             if (!moving) _animTimer.Stop();
+        }
+
+        /// <summary>Windows sends WM_DPICHANGED when the window is dragged to a
+        /// display with different scaling (or the scaling is changed under it).
+        /// Because the manifest declares PerMonitorV2, Windows does NOT stretch
+        /// the old pixels -- it expects the app to redraw at the new scale, and
+        /// everything here is drawn from a scale factor, so all that is needed is
+        /// to rebuild the fonts and re-pick a size that fits the new display.
+        ///
+        /// Without this handler PerMonitorV2 would look worse than the old system
+        /// awareness: correct pixel density but a layout still measured for the
+        /// previous monitor.</summary>
+        protected override void OnDpiChangedAfterParent(EventArgs e)
+        {
+            base.OnDpiChangedAfterParent(e);
+            ApplyDpiChange();
+        }
+
+        private void ApplyDpiChange()
+        {
+            try
+            {
+                ClientSize = PickWindowSize(DeviceDpi / 96f, Screen.FromControl(this));
+                BuildFonts();
+                _ease.SnapAll();     // no easing across a resize; it reads as a glitch
+                Invalidate();
+            }
+            catch (Exception) { }
         }
 
         protected override void OnVisibleChanged(EventArgs e)
@@ -503,6 +551,14 @@ namespace LegionApp
         /// <summary>Resolve one column's heights against the space available, then
         /// draw it. Panels that cannot reach their minimum are dropped rather than
         /// rendered as unreadable slivers.</summary>
+        /// <summary>Total height a set of slots occupies, gaps included.</summary>
+        private static float SumHeights(System.Collections.Generic.List<Slot> kept, float gap)
+        {
+            float t = 0;
+            for (int i = 0; i < kept.Count; i++) t += kept[i].Height;
+            return t + gap * (kept.Count - 1);
+        }
+
         private void DrawColumn(Graphics g, Slot[] slots, float x, float y, float w,
                                 float availH, float gap, Snapshot s, History h)
         {
@@ -558,9 +614,21 @@ namespace LegionApp
                         kept[i].Height = kept[i].Max > 0 ? Math.Min(want, kept[i].Max) : want;
                     }
                 }
-                // If nothing in this column can use the surplus, leave it empty.
-                // Stretching a fixed-content panel to fill produced a 640px-tall
-                // THROUGHPUT box holding 80px of rows.
+                // Whatever is still spare -- because this column has no flexible
+                // panel at all, or because the flexible ones hit their Max -- gets
+                // spread EVENLY across every panel here rather than left as a hole
+                // at the bottom of the column.
+                //
+                // Evenly, not into the last panel: dumping the whole remainder into
+                // one box is what produced a 640px-tall THROUGHPUT panel holding
+                // 80px of rows. A few extra pixels on each panel reads as breathing
+                // room, and the column still ends flush with the others.
+                float left = availH - SumHeights(kept, gap);
+                if (left > 1f)
+                {
+                    float each = left / kept.Count;
+                    for (int i = 0; i < kept.Count; i++) kept[i].Height += each;
+                }
             }
 
             float cy = y;

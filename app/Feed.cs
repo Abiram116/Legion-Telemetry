@@ -131,17 +131,40 @@ namespace LegionApp
 
         public void PushOpt(double? v) { if (v.HasValue) Push(v.Value); }
 
+        // Scratch buffer reused across calls. Recent() is called once per chart on
+        // every repaint -- seven times a frame, several frames a second -- and each
+        // call used to allocate a fresh array of up to 900 doubles purely to hand
+        // it to the renderer and drop it. The result is consumed synchronously
+        // inside one paint and never retained, so one buffer per series is safe.
+        //
+        // Length is returned separately because the buffer is deliberately allowed
+        // to be longer than the data: callers must respect `count`, not `.Length`.
+        private double[] _scratch;
+
         /// <summary>The most recent `n` samples, oldest first, so charts can draw
-        /// left-to-right with the newest value at the right edge.</summary>
-        public double[] Recent(int n)
+        /// left-to-right with the newest value at the right edge. The returned
+        /// array is reused -- copy it if you need to keep it.</summary>
+        public double[] Recent(int n, out int count)
         {
             int take = Math.Min(n, _count);
-            var outp = new double[take];
+            if (_scratch == null || _scratch.Length < take) _scratch = new double[Math.Max(take, 64)];
             for (int i = 0; i < take; i++)
             {
                 int idx = ((_head - take + i) % _buf.Length + _buf.Length) % _buf.Length;
-                outp[i] = _buf[idx];
+                _scratch[i] = _buf[idx];
             }
+            count = take;
+            return _scratch;
+        }
+
+        /// <summary>Allocating overload, for the few callers that want an array
+        /// sized exactly to the data.</summary>
+        public double[] Recent(int n)
+        {
+            int take;
+            double[] buf = Recent(n, out take);
+            var outp = new double[take];
+            Array.Copy(buf, outp, take);
             return outp;
         }
     }
@@ -224,20 +247,57 @@ namespace LegionApp
             catch (Exception) { }
         }
 
+        // Control lines are queued and written by one dedicated thread rather than
+        // written inline. Two reasons, both about not freezing the UI:
+        //   * These are called from the window's show/hide path, which is a
+        //     message-pump callback. Writing to a pipe there means a collector
+        //     that is slow to drain its stdin stalls the whole interface.
+        //   * A single draining thread preserves order, which matters: "tray 1"
+        //     followed by "procs 0" must not arrive reversed.
+        private readonly Queue<string> _ctlQueue = new Queue<string>();
+        private readonly AutoResetEvent _ctlSignal = new AutoResetEvent(false);
+        private Thread _ctlThread;
+
         /// <summary>Retune the collector's cadence without restarting it.
-        /// Accepts "interval &lt;ms&gt;" and "slow &lt;ms&gt;"; the collector clamps
-        /// both to sane bounds on its side.</summary>
+        /// Accepts "interval &lt;ms&gt;", "slow &lt;ms&gt;", "lite", "tray" and
+        /// "procs"; the collector clamps values to sane bounds on its side.
+        /// Returns immediately -- the write happens on the writer thread.</summary>
         public void SendControl(string line)
         {
-            try
+            lock (_ctlQueue)
             {
-                if (_proc == null || _proc.HasExited) return;
-                StreamWriter w = _proc.StandardInput;
-                if (w == null) return;
-                w.WriteLine(line);
-                w.Flush();
+                // Bound the queue: if the collector has wedged entirely there is no
+                // point accumulating retunes that will never be read.
+                if (_ctlQueue.Count > 64) return;
+                _ctlQueue.Enqueue(line);
             }
-            catch (Exception) { }
+            _ctlSignal.Set();
+        }
+
+        private void ControlWriteLoop()
+        {
+            while (!_stop)
+            {
+                _ctlSignal.WaitOne(500);
+                while (!_stop)
+                {
+                    string line;
+                    lock (_ctlQueue)
+                    {
+                        if (_ctlQueue.Count == 0) break;
+                        line = _ctlQueue.Dequeue();
+                    }
+                    try
+                    {
+                        if (_proc == null || _proc.HasExited) continue;
+                        StreamWriter w = _proc.StandardInput;
+                        if (w == null) continue;
+                        w.WriteLine(line);
+                        w.Flush();
+                    }
+                    catch (Exception) { }
+                }
+            }
         }
 
         public void Start(int intervalMs)
@@ -266,6 +326,10 @@ namespace LegionApp
             _reader = new Thread(ReadLoop);
             _reader.IsBackground = true;
             _reader.Start();
+
+            _ctlThread = new Thread(ControlWriteLoop);
+            _ctlThread.IsBackground = true;
+            _ctlThread.Start();
         }
 
         private void ReadLoop()
@@ -591,6 +655,7 @@ namespace LegionApp
         public void Dispose()
         {
             _stop = true;
+            try { _ctlSignal.Set(); } catch (Exception) { }   // wake the writer so it can exit
             try
             {
                 if (_proc != null && !_proc.HasExited)

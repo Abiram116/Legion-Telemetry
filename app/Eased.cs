@@ -68,9 +68,23 @@ namespace LegionApp
             {
                 double c = _cur[i], t = _tgt[i];
                 double d = t - c;
-                // Snap once the remainder is below display resolution, otherwise the
-                // asymptote keeps the timer alive forever for no visible benefit.
-                if (Math.Abs(d) < 0.05)
+
+                // Snap threshold is RELATIVE to the value, not a flat 0.05.
+                //
+                // A flat threshold is wrong because these slots differ by three
+                // orders of magnitude. Converging a temperature of 54 to within
+                // 0.05 takes about ten frames; a fan at 2100 rpm takes thirteen --
+                // and every one of those frames is a full-window repaint costing
+                // ~8 ms, for motion that stopped being visible after the third.
+                // Measured: this was holding the paint rate at 6-7/s when the data
+                // itself only changes once a second.
+                //
+                // Nothing here is displayed finer than whole units, so a remainder
+                // of 0.4% of the value cannot change a single rendered pixel.
+                double eps = Math.Abs(t) * 0.004;
+                if (eps < 0.5) eps = 0.5;
+
+                if (Math.Abs(d) < eps)
                 {
                     _cur[i] = t;
                     continue;

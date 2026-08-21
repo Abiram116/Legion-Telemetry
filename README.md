@@ -43,6 +43,14 @@ priority on the efficiency cores. Memory is handed back to Windows a few seconds
 later, once the heap has been compacted. Re-open it and everything comes straight
 back.
 
+**About those numbers.** They were measured on my machine, at a 1700×960 window,
+with nothing else going on — not a guarantee, and yours will differ. The
+dashboard paints every pixel on the CPU, so its cost scales with the window's
+area and climbs when the machine is already busy; on a bigger window or under
+load you should expect to see more than 0.36%. The tray figure is the stable
+one, and it is the one that matters, because that is where the app sits ~99% of
+the time.
+
 ## How it works
 
 <p align="center">

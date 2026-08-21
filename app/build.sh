@@ -16,6 +16,17 @@ mkdir -p "$OUT_DIR"
 CSC='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 SOURCES=(Program.cs Dashboard.cs Feed.cs Render.cs Palette.cs Tray.cs Eased.cs StartupEntry.cs Efficiency.cs FastJson.cs AssemblyInfo.cs)
 ICON="$HERE/LegionVitals.ico"
+MANIFEST="$HERE/LegionVitals.exe.manifest"
+
+# Validate the XML side-files before building. A malformed .config or .manifest
+# does not fail the compile -- it fails at LAUNCH, with Windows reporting only
+# "side-by-side configuration is incorrect" and no hint as to which file or why.
+# (The usual cause is an unescaped "--" inside an XML comment, which is illegal
+# and which every hand-written comment here is one typo away from.)
+for xml in "$HERE/App.config" "$MANIFEST"; do
+  python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse(sys.argv[1])" "$xml" \
+    || { echo "ERROR: $xml is not well-formed XML" >&2; exit 1; }
+done
 
 if [[ ! -f "$ICON" ]]; then
   echo "==> generating icon"
@@ -24,6 +35,10 @@ fi
 
 win_out="$(wslpath -w "$OUT_DIR/LegionVitals.exe")"
 win_icon="$(wslpath -w "$ICON")"
+# Embedded rather than shipped alongside: an external <exe>.manifest is easy to
+# lose in a copy, and Windows silently falls back to system DPI awareness if it
+# goes missing -- which is exactly the blurry-on-the-laptop-panel bug.
+win_manifest="$(wslpath -w "$MANIFEST")"
 win_srcs=()
 for s in "${SOURCES[@]}"; do
   win_srcs+=("$(wslpath -w "$HERE/$s")")
@@ -34,6 +49,7 @@ powershell.exe -NoProfile -NonInteractive -Command "
   & '$CSC' /nologo /target:winexe /platform:x64 /optimize+ \
      /out:'$win_out' \
      /win32icon:'$win_icon' \
+     /win32manifest:'$win_manifest' \
      /reference:System.dll \
      /reference:System.Drawing.dll \
      /reference:System.Windows.Forms.dll \
