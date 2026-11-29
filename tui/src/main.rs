@@ -384,8 +384,6 @@ fn draw_header(
     // temperature on screen is a real die reading and whether Lenovo's exact
     // power/GPU modes are available, rather than assuming.
     spans.push(Span::styled("  ", banner));
-    spans.push(badge("LHM", t.lhm_available));
-    spans.push(Span::styled(" ", banner));
     spans.push(badge("EC", t.helper_available));
     spans.push(Span::styled(" ", banner));
     spans.push(badge("FANS", !t.fans.is_empty()));

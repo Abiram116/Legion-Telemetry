@@ -25,7 +25,8 @@
 $ErrorActionPreference = "Stop"
 
 $InstallDir = "C:\Program Files\LegionHelper"
-$ScriptPath = Join-Path $InstallDir "query.ps1"
+$ScriptPath = Join-Path $InstallDir "query.ps1"     # legacy, removed below
+$HelperPath = Join-Path $InstallDir "LegionHelper.exe"
 $OutputPath = Join-Path $InstallDir "telemetry.json"
 $TaskName   = "LegionTelemetryHelper"
 
@@ -41,111 +42,33 @@ icacls $InstallDir /inheritance:r /grant:r `
     "*S-1-5-32-544:(OI)(CI)F" `
     "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
 
-# --- 2. The privileged query script (fixed, read-only, no parameters) ----------
-# NOTE: single-quoted here-string -> nothing below is expanded by THIS script.
-$queryScript = @'
-# Runs as SYSTEM via the LegionTelemetryHelper scheduled task. Read-only.
-$ErrorActionPreference = "SilentlyContinue"
-$out = [ordered]@{}
-$out.collected_at_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-
-# Lenovo Gamezone WMI -- the same interface Legion Space / LenovoLegionToolkit use.
-try {
-    $gz = Get-CimInstance -Namespace root\wmi -ClassName LENOVO_GAMEZONE_DATA -ErrorAction Stop
-    $out.raw_smart_fan_mode = (Invoke-CimMethod -InputObject $gz -MethodName GetSmartFanMode).Data
-    $out.raw_thermal_mode   = (Invoke-CimMethod -InputObject $gz -MethodName GetThermalMode).Data
-    $out.raw_igpu_mode      = (Invoke-CimMethod -InputObject $gz -MethodName GetIGPUModeStatus).Data
-    $out.raw_igpu_supported = (Invoke-CimMethod -InputObject $gz -MethodName IsSupportIGPUMode).Data
-    $out.lenovo_cpu_temp_c  = (Invoke-CimMethod -InputObject $gz -MethodName GetCPUTemp).Data
-    $out.lenovo_gpu_temp_c  = (Invoke-CimMethod -InputObject $gz -MethodName GetGPUTemp).Data
-    $out.lenovo_query_ok = $true
-} catch {
-    $out.lenovo_query_ok = $false
-    $out.lenovo_error = "$($_.Exception.Message)"
+# --- 2. The privileged helper (compiled, read-only, no parameters) -------------
+# LegionHelper.exe replaces the PowerShell query script this used to write.
+# Each PowerShell run cost ~8.6 s of CPU; the helper is started once, answers
+# "poll now" signals from the collector in milliseconds, and exits on its own
+# two minutes after the app stops asking. See LegionHelper.cs.
+$HelperSrc = Join-Path $PSScriptRoot "bin\LegionHelper.exe"
+if (-not (Test-Path $HelperSrc)) {
+    throw "bin\LegionHelper.exe not found -- run windows-helper/build.sh first"
 }
+# Stop a running copy so the file can be replaced.
+Get-Process LegionHelper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+Copy-Item $HelperSrc $HelperPath -Force
+Write-Host "  Installed $HelperPath"
 
-# --- Fan RPM and EC temperature sensors -------------------------------------
-# LENOVO_GAMEZONE_DATA has no fan-speed method and its GetCPUTemp/GetGPUTemp both
-# return 0 on this BIOS (RYCN29WW). The working route is
-# LENOVO_OTHER_METHOD.GetFeatureValue, whose ids were discovered on this machine
-# with windows-helper/probe-sensors.ps1:
-#
-#   0x04030001 / 0x04030002  fan 1 / fan 2 tachometer, RPM
-#   0x05<n>0000              EC temperature sensor <n>, degrees C
-#
-# The sensor numbering matches Sensor_ID in LENOVO_FAN_TABLE_DATA (1, 4 and 5 on
-# this chassis), which is also where the fan RPM range comes from. Getters only.
-$out.fans = @()
-$out.lenovo_sensors = @()
-try {
-    $om = Get-CimInstance -Namespace root\wmi -ClassName LENOVO_OTHER_METHOD -ErrorAction Stop
-
-    foreach ($f in @(@{id=1; fid=0x04030001}, @{id=2; fid=0x04030002})) {
-        try {
-            $v = (Invoke-CimMethod -InputObject $om -MethodName GetFeatureValue `
-                    -Arguments @{ IDs = [uint32]$f.fid } -ErrorAction Stop).value
-            # A stopped fan legitimately reads 0; only absurd values are rejected.
-            if ($null -ne $v -and $v -lt 30000) {
-                $out.fans += [ordered]@{ id = $f.id; rpm = [int]$v }
-            }
-        } catch {}
-    }
-
-    foreach ($s in 1, 2, 3, 4, 5, 6) {
-        try {
-            $id = [uint32](0x05000000 -bor ($s -shl 16))
-            $v = (Invoke-CimMethod -InputObject $om -MethodName GetFeatureValue `
-                    -Arguments @{ IDs = $id } -ErrorAction Stop).value
-            if ($null -ne $v -and $v -gt 0 -and $v -lt 125) {
-                $out.lenovo_sensors += [ordered]@{ id = $s; c = [int]$v }
-            }
-        } catch {}
-    }
-    $out.sensor_query_ok = $true
-} catch {
-    $out.sensor_query_ok = $false
-}
-
-# Fan RPM limits, used to scale the fan gauges rather than assuming a ceiling.
-try {
-    $ft = Get-CimInstance -Namespace root\wmi -ClassName LENOVO_FAN_TABLE_DATA -ErrorAction Stop |
-          Select-Object -First 1
-    if ($ft) {
-        $out.fan_min_rpm = [int]$ft.CurrentFanMinSpeed
-        $out.fan_max_rpm = [int]$ft.CurrentFanMaxSpeed
-    }
-} catch {}
-
-# SSD reliability counters (requires elevation).
-try {
-    $rel = Get-PhysicalDisk | Get-StorageReliabilityCounter -ErrorAction Stop | Select-Object -First 1
-    $out.ssd_wear_pct      = $rel.Wear
-    $out.ssd_temp_c        = $rel.Temperature
-    $out.ssd_poweronhours  = $rel.PowerOnHours
-    $out.ssd_reliability_ok = $true
-} catch {
-    $out.ssd_reliability_ok = $false
-}
-
-# Atomic write: temp file then move, so a concurrent reader never sees a partial file.
-$json  = $out | ConvertTo-Json -Depth 4 -Compress
-$tmp   = "C:\Program Files\LegionHelper\telemetry.json.tmp"
-$final = "C:\Program Files\LegionHelper\telemetry.json"
-Set-Content -Path $tmp -Value $json -Encoding UTF8
-Move-Item -Path $tmp -Destination $final -Force
-'@
-
-Set-Content -Path $ScriptPath -Value $queryScript -Encoding UTF8
-Write-Host "  Wrote $ScriptPath"
+# The old per-sample PowerShell script is no longer used.
+Remove-Item $ScriptPath -Force -ErrorAction SilentlyContinue
 
 # --- 3. Register the task: SYSTEM, highest privilege, NO trigger (manual only) --
-$action = New-ScheduledTaskAction -Execute "powershell.exe" `
-    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+# No execution time limit (PT0S): the helper ends itself when idle. IgnoreNew
+# makes a Run while it is already alive a no-op.
+$action = New-ScheduledTaskAction -Execute $HelperPath
 $principal = New-ScheduledTaskPrincipal -UserId "S-1-5-18" -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -Priority 7
 Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal `
-    -Settings $settings -Description "Read-only hardware telemetry for legion-stat" -Force | Out-Null
+    -Settings $settings -Description "Read-only Lenovo sensor helper for Legion Vitals" -Force | Out-Null
 Write-Host "  Registered task '$TaskName' (runs as SYSTEM, no timer)"
 
 # --- 4. Allow standard users to RUN (not modify) the task ----------------------
@@ -169,8 +92,8 @@ try {
 }
 
 # --- 5. Smoke test -------------------------------------------------------------
-Write-Host "`nVerifying script ACLs (Users should be (RX), not (F)/(M)/(W)):" -ForegroundColor Cyan
-icacls $ScriptPath
+Write-Host "`nVerifying helper ACLs (Users should be (RX), not (F)/(M)/(W)):" -ForegroundColor Cyan
+icacls $HelperPath
 
 Write-Host "`nTriggering a test run..." -ForegroundColor Cyan
 Start-ScheduledTask -TaskName $TaskName

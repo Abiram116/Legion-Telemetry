@@ -17,6 +17,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using System.Threading;
 
@@ -37,20 +38,11 @@ namespace LegionCollector
     /// as one immutable object so the fast loop never sees a torn read.</summary>
     internal sealed class SlowSnapshot
     {
-        public double? CpuDieTempC;       // real Tctl/Tdie, only from LHM
-        public double? CpuPackageW;
-        public double? CpuMaxClockMhz;
-        public double? IgpuTempC;
-        public double? IgpuPowerW;        // LHM only -- no other source exposes this
-        public double? IgpuClockMhz;      // LHM only
-        public double? DgpuTempLhmC;
-        public double? DgpuHotspotC;      // LHM only -- NVML exposes edge temp, not hotspot
+        public double? CpuDieTempC;       // best CPU reading: EC zone 4, else TZ01
         public double? SkinTempC;         // ACPI chassis zone (NOT a die temp)
         public double? SsdTempC;
         public double? EcCpuTempC;
-        public double? RamDimmTempC;      // LHM only -- per-module RAM temperature
         public string TempSource = "none";
-        public bool LhmAvailable;
         public List<KeyValuePair<string, double>> Fans = new List<KeyValuePair<string, double>>();
         public List<KeyValuePair<int, double>> EcSensors = new List<KeyValuePair<int, double>>();
         public int FanMinRpm, FanMaxRpm;
@@ -111,7 +103,6 @@ namespace LegionCollector
                     int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out intervalMs);
                 else if (a == "--slow-ms" && i + 1 < args.Length)
                     int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out slowEveryMs);
-                else if (a == "--lhm-url" && i + 1 < args.Length) _lhm.SetUrl(args[++i]);
                 else if (a == "--bench") bench = true;
                 else if (a == "--help" || a == "-h") { PrintHelp(); return 0; }
             }
@@ -146,7 +137,7 @@ namespace LegionCollector
                     pdh.Collect(); cpu.Sample();
                     RunSlowOnce();
                     batt.Poll();
-                    if (useNvml) nvml.Poll();
+                    if (useNvml) PollDgpu(nvml);
                     stdout.WriteLine(BuildFrame(pdh, cpu, batt, nvml, useNvml, true));
                     return 0;
                 }
@@ -177,15 +168,23 @@ namespace LegionCollector
                 {
                     sw.Restart();
 
+                    Prof.Tick();
                     bool lite = _lite;
                     // PDH and NVML are the costly half of a tick; neither feeds
                     // anything the tray can show.
                     if (!lite)
                     {
                         pdh.Collect();
-                        if (useNvml) nvml.Poll();
+                        if (useNvml) PollDgpu(nvml);
                     }
+                    else if (useNvml)
+                    {
+                        // Nothing hidden shows the dGPU; hold no session open on it.
+                        nvml.Release();
+                    }
+                    Prof.Mark(0);
                     cpu.Sample();
+                    Prof.Mark(1);
                     // The battery IOCTL is only worth its cost if something will
                     // render the result. The tray tooltip does not show charge,
                     // so in tray mode this is pure waste every single tick.
@@ -193,7 +192,11 @@ namespace LegionCollector
 
                     try
                     {
-                        stdout.WriteLine(BuildFrame(pdh, cpu, batt, nvml, useNvml, false));
+                        // null = tray frame with nothing new to say.
+                        string frame = BuildFrame(pdh, cpu, batt, nvml, useNvml, false);
+                        Prof.Mark(2);
+                        if (frame != null) stdout.WriteLine(frame);
+                        Prof.Mark(3);
                     }
                     catch (IOException) { break; }      // TUI closed the pipe
                     catch (ObjectDisposedException) { break; }
@@ -204,6 +207,8 @@ namespace LegionCollector
                     // hand the pages back periodically rather than only once on
                     // the transition into tray mode.
                     if (_tray && (++_trayTicks % 40) == 0) Efficiency.TrimWorkingSet();
+                    Prof.Mark(4);
+                    Prof.Report();
 
                     int rest = _intervalMs - (int)sw.ElapsedMilliseconds;
                     if (rest > 0) Thread.Sleep(rest);
@@ -310,8 +315,6 @@ namespace LegionCollector
             Console.WriteLine("  --once             emit a single merged JSON object and exit");
             Console.WriteLine("  --interval-ms N    fast-loop period (default 1000, min 100)");
             Console.WriteLine("  --slow-ms N        WMI/sensor thread period (default 3000)");
-            Console.WriteLine("  --lhm-url URL      LibreHardwareMonitor web server (default");
-            Console.WriteLine("                     http://localhost:8085/data.json)");
             Console.WriteLine("  --no-nvml          never touch nvml.dll (keeps the dGPU parked)");
             Console.WriteLine();
             Console.WriteLine("Streams one compact JSON object per line on stdout.");
@@ -330,7 +333,6 @@ namespace LegionCollector
         }
 
         // ------------------------------------------------------------------ slow thread
-        private static readonly LhmSensors _lhm = new LhmSensors();
         private static readonly ThermalZones _tz = new ThermalZones();
         private static readonly LenovoHelper _helper = new LenovoHelper();
         private static int _slowRound;
@@ -339,8 +341,10 @@ namespace LegionCollector
         {
             while (_running)
             {
+                ulong c0 = Prof.Now();
                 try { RunSlowOnce(); }
                 catch (Exception) { }
+                Prof.Slow(Prof.Now() - c0);
                 Thread.Sleep(_slowMs);
             }
         }
@@ -380,6 +384,7 @@ namespace LegionCollector
                     {
                         _tray = v != 0;
                         if (v != 0) _lite = true;
+                        _lastTrayKey = -1;   // first frame after a switch always goes out
                         // Follow the front-end down: while the dashboard is
                         // hidden neither process has anything time-sensitive to
                         // do, so both go to background priority, EcoQoS and the
@@ -398,47 +403,24 @@ namespace LegionCollector
         {
             _slowRound++;
 
-            // The LHM poller runs on its own thread; keep its cadence in step with
-            // this one so tray mode is not still polling every two seconds. It
-            // picks up a LibreHardwareMonitor started after the collector on its
-            // own, so there is no re-probe to schedule here any more.
-            _lhm.SetPollInterval(_slowMs);
-
             TriggerLenovoHelper();
-            _lhm.Refresh();
-            // ACPI thermal zones come from a WMI query, which is the most
-            // expensive single call on this thread. It is only ever a fallback
-            // for the CPU temperature, so in tray mode it is skipped outright
-            // whenever LibreHardwareMonitor already produced a real reading --
-            // the number it would supply would be discarded anyway.
-            if (!_tray || !_lhm.CpuTempC.HasValue) _tz.Refresh();
+            // ACPI thermal zones come from a WMI query, the most expensive single
+            // call on this thread, and are only a fallback for the CPU temperature.
+            // In tray mode skip it whenever the EC already gave a reading.
+            if (!_tray || !_helper.EcCpuTempC.HasValue) _tz.Refresh();
             _helper.Refresh();
 
             var s = new SlowSnapshot();
-            s.LhmAvailable = _lhm.Available;
-            s.CpuDieTempC = _lhm.CpuTempC;
-            s.CpuPackageW = _lhm.CpuPackageW;
-            s.CpuMaxClockMhz = _lhm.CpuMaxClockMhz;
-            s.IgpuTempC = _lhm.IgpuTempC;
-            s.IgpuPowerW = _lhm.IgpuPowerW;
-            s.IgpuClockMhz = _lhm.IgpuClockMhz;
-            s.DgpuTempLhmC = _lhm.DgpuTempC;
-            s.DgpuHotspotC = _lhm.DgpuHotspotC;
-            s.RamDimmTempC = _lhm.RamDimmTempC;
             s.SkinTempC = _tz.SkinTempC;
             s.EcCpuTempC = _helper.EcCpuTempC;
             s.EcSensors = new List<KeyValuePair<int, double>>(_helper.EcSensors);
             s.FanMinRpm = _helper.FanMinRpm;
             s.FanMaxRpm = _helper.FanMaxRpm;
 
-            // Fans: prefer LibreHardwareMonitor's named sensors when present, else the
-            // Lenovo EC tachometers the helper reads.
-            s.Fans = new List<KeyValuePair<string, double>>(_lhm.Fans);
-            if (s.Fans.Count == 0)
-            {
-                foreach (var f in _helper.Fans)
-                    s.Fans.Add(new KeyValuePair<string, double>("Fan " + f.Key, f.Value));
-            }
+            // Fans: the Lenovo EC tachometers the helper reads.
+            s.Fans = new List<KeyValuePair<string, double>>(_helper.Fans.Count);
+            foreach (var f in _helper.Fans)
+                s.Fans.Add(new KeyValuePair<string, double>("Fan " + f.Key, f.Value));
 
             // Truthful provenance so the UI can label the number it shows, ordered by
             // measured coupling to the CPU rather than by what the source is called.
@@ -452,8 +434,7 @@ namespace LegionCollector
             // TZ01 is named a "thermal zone" and was long assumed to be case skin,
             // but it responds as fast as the EC's CPU zone, so it is a valid fallback
             // rather than a last resort.
-            if (s.CpuDieTempC.HasValue) s.TempSource = "lhm-tctl";
-            else if (s.EcCpuTempC.HasValue) { s.CpuDieTempC = s.EcCpuTempC; s.TempSource = "ec-zone4"; }
+            if (s.EcCpuTempC.HasValue) { s.CpuDieTempC = s.EcCpuTempC; s.TempSource = "ec-zone4"; }
             else if (s.SkinTempC.HasValue) { s.CpuDieTempC = s.SkinTempC; s.TempSource = "acpi-tz01"; }
             else s.TempSource = "none";
 
@@ -463,7 +444,7 @@ namespace LegionCollector
             s.ThermalModeRaw = _helper.ThermalModeRaw;
             s.SsdWearPct = _helper.SsdWearPct;
             s.SsdPowerOnHours = _helper.SsdPowerOnHours;
-            s.SsdTempC = _lhm.SsdTempC.HasValue ? _lhm.SsdTempC : _helper.SsdTempC;
+            s.SsdTempC = _helper.SsdTempC;
 
             // Volumes are cheap but pointless when nothing shows them. Process
             // enumeration walks every process on the machine and is by far the most
@@ -485,13 +466,64 @@ namespace LegionCollector
             _slow = s;
         }
 
-        /// <summary>Kick the SYSTEM scheduled task via the Task Scheduler COM API.
-        /// The old collector shelled out to Start-ScheduledTask, which measured
-        /// 241 ms; late-bound COM does the same job in about a millisecond.</summary>
+        // ------------------------------------------------------------ Lenovo helper
+        //
+        // The Lenovo WMI data needs SYSTEM, which only the LegionTelemetryHelper
+        // scheduled task has. The task now runs LegionHelper.exe, which stays
+        // resident while it is being asked and exits two minutes after it is not
+        // (windows-helper/LegionHelper.cs). Asking is a SetEvent on a named
+        // event: no process start, no Task Scheduler round trip.
+        //
+        // The task is only Run when the helper is not answering, and never more
+        // often than RunGap. That bound also matters for an install that still
+        // has the old PowerShell helper (no event exists): each of its runs costs
+        // ~8.6 s of CPU, and it used to be started on every slow tick -- every
+        // 3 s with the dashboard open.
+        private const string HelperPollEvent = @"Global\LegionVitalsHelperPoll";
+        private static EventWaitHandle _helperPoll;
+        private static DateTime _lastTaskRun = DateTime.MinValue;
+
+        private static void TriggerLenovoHelper()
+        {
+            if (_helperPoll == null)
+            {
+                EventWaitHandle h;
+                if (EventWaitHandle.TryOpenExisting(HelperPollEvent,
+                        EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize, out h))
+                    _helperPoll = h;
+            }
+            if (_helperPoll != null)
+            {
+                try { _helperPoll.Set(); }
+                catch (Exception) { _helperPoll.Dispose(); _helperPoll = null; }
+            }
+            if (HelperFresh()) return;
+
+            // Not answering: not started yet, exited after idling, or the old
+            // PowerShell helper. Holding our event handle keeps the event object
+            // alive across a helper restart, and the new helper simply opens it.
+            TimeSpan runGap = _helperPoll != null ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(60);
+            if (DateTime.UtcNow - _lastTaskRun < runGap) return;
+            _lastTaskRun = DateTime.UtcNow;
+            RunHelperTask();
+        }
+
+        /// <summary>The helper's last write is recent enough to count as alive.</summary>
+        private static bool HelperFresh()
+        {
+            long? at = _helper.CollectedAtMs;
+            if (!at.HasValue) return false;
+            long ageMs = UnixMs() - at.Value;
+            return ageMs >= 0 && ageMs < Math.Max(10000, _slowMs * 3L);
+        }
+
+        /// <summary>Start the SYSTEM scheduled task via the Task Scheduler COM API
+        /// (about a millisecond, against 241 ms for shelling out to
+        /// Start-ScheduledTask).</summary>
         private static object _schedService;
         private static bool _schedFailed;
 
-        private static void TriggerLenovoHelper()
+        private static void RunHelperTask()
         {
             if (_schedFailed) return;
             try
@@ -515,7 +547,7 @@ namespace LegionCollector
             catch (Exception)
             {
                 // Helper not installed, or we lack rights to run it. Either way this
-                // is optional data — stop retrying so we don't burn cycles.
+                // is optional data; stop retrying so we don't burn cycles.
                 _schedFailed = true;
             }
         }
@@ -701,8 +733,33 @@ namespace LegionCollector
             return live[0];
         }
 
+        // ------------------------------------------------------------------- dGPU gating
+        private static readonly DgpuGate _gate = new DgpuGate();
+
+        /// <summary>Hybrid unless the helper positively says dGPU-only (raw 0).
+        /// Not knowing is treated as Hybrid, the mode where a wrong guess costs
+        /// battery; in dGPU-only mode the card is awake anyway.</summary>
+        private static bool _assumeHybrid =
+            Environment.GetEnvironmentVariable("LEGION_ASSUME_HYBRID") == "1";
+
+        private static bool IsHybrid()
+        {
+            if (_assumeHybrid) return true;   // for testing the Hybrid path from dGPU mode
+            SlowSnapshot slow = _slow;
+            return !(slow != null && slow.GpuModeRaw.HasValue && slow.GpuModeRaw.Value == 0);
+        }
+
+        private static void PollDgpu(Nvml nvml)
+        {
+            bool hybrid = IsHybrid();
+            if (!_gate.ShouldPoll(hybrid, nvml)) return;
+            nvml.Poll();
+            _gate.AfterPoll(hybrid, nvml);
+        }
+
         // -------------------------------------------------------------------- frame build
         private static readonly Json J = new Json();
+        private static long _lastTrayKey = -1, _lastTrayEmit;
 
         private static string BuildFrame(PdhQuery pdh, CpuSampler cpu, BatteryMonitor batt,
                                         Nvml nvml, bool useNvml, bool includeInventory)
@@ -725,7 +782,22 @@ namespace LegionCollector
             // there is nothing to report.
             if (_tray)
             {
-                J.Put("t", UnixMs());
+                // Say nothing unless something the tray shows has changed. A
+                // silent tick means the app's UI thread never wakes at all; an
+                // idle machine changes none of these for minutes at a time. A
+                // heartbeat every minute keeps the tooltip's load figure honest.
+                double? tc = slow.CpuDieTempC.HasValue ? slow.CpuDieTempC : slow.SkinTempC;
+                long key = (tc.HasValue ? (long)Math.Round(tc.Value) : 999)
+                         | ((long)(cpu.Total / 5.0) << 10)
+                         | ((long)(slow.Fans.Count > 0 ? (int)slow.Fans[0].Value : 0) << 20)
+                         | ((long)(slow.PowerModeRaw.HasValue ? slow.PowerModeRaw.Value & 0xFF : 0xFF) << 40)
+                         | ((long)(slow.GpuModeRaw.HasValue ? slow.GpuModeRaw.Value & 0xF : 0xF) << 48);
+                long now = UnixMs();
+                if (key == _lastTrayKey && now - _lastTrayEmit < 60000) return null;
+                _lastTrayKey = key;
+                _lastTrayEmit = now;
+
+                J.Put("t", now);
                 J.Put("tray", true);
                 J.Put("lite", true);
                 J.Put("cpu_load", cpu.Total, 1);
@@ -733,6 +805,10 @@ namespace LegionCollector
                 J.PutN("cpu_skin_temp_c", slow.SkinTempC, 1);
                 J.Put("cpu_temp_source", slow.TempSource);
                 if (slow.Fans.Count > 0) J.Put("fan_rpm", slow.Fans[0].Value, 0);
+                // Fn+Q mode and GPU mode, for the tooltip. Both come from the
+                // helper's file, which the slow loop already reads.
+                J.PutN("power_mode_raw", slow.PowerModeRaw);
+                J.PutN("gpu_mode_raw", slow.GpuModeRaw);
                 J.EndObj();
                 return J.ToString();
             }
@@ -752,8 +828,6 @@ namespace LegionCollector
             J.PutN("cpu_die_temp_c", slow.CpuDieTempC, 1);
             J.PutN("cpu_skin_temp_c", slow.SkinTempC, 1);
             J.Put("cpu_temp_source", slow.TempSource);
-            J.PutN("cpu_package_w", slow.CpuPackageW, 1);
-            J.PutN("cpu_clock_mhz", slow.CpuMaxClockMhz, 0);
 
             // --- memory ---
             double ramTotal, ramUsed, ramPct, commitTotal, commitUsed;
@@ -782,9 +856,6 @@ namespace LegionCollector
                 J.Put("igpu_shared_mb", igpu.SharedMb, 1);
             }
             J.Put("igpu_vram_total_mb", _inv.IgpuVramTotalMb);
-            J.PutN("igpu_temp_c", slow.IgpuTempC, 1);
-            J.PutN("igpu_power_w", slow.IgpuPowerW, 1);
-            J.PutN("igpu_clock_mhz", slow.IgpuClockMhz, 0);
 
             J.Arr("gpu_adapters");
             foreach (GpuAdapter a in adapters)
@@ -802,6 +873,8 @@ namespace LegionCollector
             bool dgpuOn = useNvml && nvml.Available && nvml.TempC.HasValue;
             J.Put("dgpu_active", dgpuOn);
             J.Put("dgpu_powered_off", useNvml && nvml.PoweredOff);
+            J.Put("dgpu_dstate", _gate.DState);
+            J.Put("dgpu_state", useNvml ? _gate.State : "off");
             J.PutN("dgpu_temp_c", nvml.TempC);
             J.PutN("dgpu_util", nvml.UtilPct);
             J.PutN("dgpu_mem_util", nvml.MemUtilPct);
@@ -813,8 +886,6 @@ namespace LegionCollector
             J.PutN("dgpu_pstate", nvml.PState);
             J.PutN("dgpu_vram_used_mb", nvml.VramUsedMb);
             J.PutN("dgpu_vram_total_mb", nvml.VramTotalMb);
-            J.PutN("dgpu_temp_lhm_c", slow.DgpuTempLhmC, 1);
-            J.PutN("dgpu_hotspot_c", slow.DgpuHotspotC, 1);
 
             // --- battery ---
             J.PutN("batt_pct", batt.ChargePct);
@@ -859,9 +930,7 @@ namespace LegionCollector
             J.PutN("thermal_mode_raw", slow.ThermalModeRaw);
             J.PutN("ssd_temp_c", slow.SsdTempC, 1);
             J.PutN("ssd_wear_pct", slow.SsdWearPct, 1);
-            J.PutN("ram_dimm_temp_c", slow.RamDimmTempC, 1);
             J.PutN("ssd_power_on_hours", slow.SsdPowerOnHours);
-            J.Put("lhm_available", slow.LhmAvailable);
 
             J.Arr("fans");
             foreach (var f in slow.Fans)
@@ -973,5 +1042,44 @@ namespace LegionCollector
             }
             return total;
         }
+    }
+
+    /// <summary>Opt-in cycle profiler (LEGION_COLLECTOR_PROF=1): exact CPU cycles
+    /// per section of the fast loop and per slow-loop run, reported on stderr
+    /// every 30 s. Cycle counts, not wall time or GetThreadTimes, because the
+    /// latter is charged in 15.6 ms ticks and cannot see a microsecond wakeup.</summary>
+    internal static class Prof
+    {
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
+        [DllImport("kernel32.dll")] private static extern bool QueryThreadCycleTime(IntPtr h, out ulong c);
+
+        private static readonly bool On =
+            Environment.GetEnvironmentVariable("LEGION_COLLECTOR_PROF") == "1";
+        private static readonly ulong[] _acc = new ulong[5];
+        private static ulong _last, _slowAcc;
+        private static int _ticks, _slowRuns;
+        private static readonly Stopwatch _since = Stopwatch.StartNew();
+
+        public static ulong Now()
+        {
+            if (!On) return 0;
+            ulong c; QueryThreadCycleTime(GetCurrentThread(), out c); return c;
+        }
+        public static void Tick() { if (On) { _last = Now(); _ticks++; } }
+        public static void Mark(int i) { if (!On) return; ulong n = Now(); _acc[i] += n - _last; _last = n; }
+        public static void Slow(ulong c) { if (On) { _slowAcc += c; _slowRuns++; } }
+
+        public static void Report()
+        {
+            if (!On || _since.ElapsedMilliseconds < 30000) return;
+            Console.Error.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "prof {0} ticks: pdh/nvml {1:N0} cpu {2:N0} frame {3:N0} write {4:N0} trim {5:N0} | slow {6} runs avg {7:N0} cyc",
+                _ticks, Avg(0), Avg(1), Avg(2), Avg(3), Avg(4), _slowRuns,
+                _slowRuns > 0 ? _slowAcc / (ulong)_slowRuns : 0));
+            for (int i = 0; i < _acc.Length; i++) _acc[i] = 0;
+            _ticks = 0; _slowAcc = 0; _slowRuns = 0;
+            _since.Restart();
+        }
+        private static ulong Avg(int i) { return _ticks > 0 ? _acc[i] / (ulong)_ticks : 0; }
     }
 }

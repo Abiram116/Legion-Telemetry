@@ -65,7 +65,10 @@ namespace LegionApp
 
         public double? CpuLoad, CpuTemp, CpuPackageW, CpuClockMhz;
         public string CpuTempSource = "";
+        /// <summary>Load per LOGICAL processor (thread), not per core.</summary>
         public double[] CpuCores = NoDoubles;
+        /// <summary>Physical cores, from the inventory; 0 until it arrives.</summary>
+        public int CpuPhysCores;
 
         public double? RamUsedGb, RamTotalGb, RamPct, CommitUsedGb, CommitTotalGb;
         public long? UptimeSec;
@@ -83,9 +86,12 @@ namespace LegionApp
         public double? NetRx, NetTx, DiskRead, DiskWrite, DiskActive;
         public double? SsdTemp, RamDimmTemp;
 
-        public bool HelperAvailable, LhmAvailable;
+        public bool HelperAvailable;
         public string PowerMode = "—";
         public string GpuMode = "—";
+        /// <summary>Title-case forms for the tray tooltip ("Quiet", "Hybrid").</summary>
+        public string PowerModeName = "";
+        public string GpuModeShort = "";
         public double FanMax = 4600;
 
         public List<FanReading> Fans = NoFans;
@@ -104,7 +110,6 @@ namespace LegionApp
         {
             switch (CpuTempSource)
             {
-                case "lhm-tctl": return "Tctl/Tdie";
                 case "ec-zone4": return "EC zone 4";
                 case "acpi-tz01": return "TZ01";
                 default: return CpuTemp.HasValue ? "sensor" : "no sensor";
@@ -403,6 +408,11 @@ namespace LegionApp
             if (!s.CpuTemp.HasValue) s.CpuTemp = FastJson.Num(line, "\"cpu_skin_temp_c\":");
             s.CpuTempSource = FastJson.Str(line, "\"cpu_temp_source\":") ?? "";
 
+            double? pm = FastJson.Num(line, "\"power_mode_raw\":");
+            double? gm = FastJson.Num(line, "\"gpu_mode_raw\":");
+            s.PowerModeName = PowerModeName(pm.HasValue ? (int?)(int)pm.Value : null);
+            s.GpuModeShort = GpuModeShort(gm.HasValue ? (int?)(int)gm.Value : null);
+
             double? rpm = FastJson.Num(line, "\"fan_rpm\":");
             if (rpm.HasValue)
             {
@@ -443,9 +453,15 @@ namespace LegionApp
             s.IgpuClockMhz = Dbl(d, "igpu_clock_mhz");
 
             int? gpuMode = Int(d, "gpu_mode_raw");
-            s.IgpuDisabled = gpuMode.HasValue && gpuMode.Value == 3;
+            // Mode 0 is dGPU-only, which is exactly when the iGPU is powered down.
+            // This previously tested for 3 and so never fired, leaving the iGPU
+            // panel showing a live-looking 0% while the chip was actually off.
+            s.IgpuDisabled = gpuMode.HasValue && gpuMode.Value == 0;
             s.GpuMode = GpuModeText(gpuMode);
-            s.PowerMode = PowerModeText(Int(d, "power_mode_raw"));
+            int? pmRaw = Int(d, "power_mode_raw");
+            s.PowerMode = PowerModeText(pmRaw);
+            s.PowerModeName = PowerModeName(pmRaw);
+            s.GpuModeShort = GpuModeShort(gpuMode);
 
             s.DgpuActive = Bln(d, "dgpu_active");
             s.DgpuTemp = Dbl(d, "dgpu_temp_c");
@@ -473,7 +489,6 @@ namespace LegionApp
             s.RamDimmTemp = Dbl(d, "ram_dimm_temp_c");
 
             s.HelperAvailable = Bln(d, "helper_available");
-            s.LhmAvailable = Bln(d, "lhm_available");
             double? fanMax = Dbl(d, "fan_max_rpm");
             if (fanMax.HasValue && fanMax.Value > 0) s.FanMax = fanMax.Value;
 
@@ -532,6 +547,10 @@ namespace LegionApp
                 if (inv != null)
                 {
                     s.CpuModel = Str(inv, "cpu_model");
+                    // Inside "inventory", cpu_cores is the PHYSICAL count (an int);
+                    // the top-level cpu_cores is the per-thread load array.
+                    int? pc = Int(inv, "cpu_cores");
+                    s.CpuPhysCores = pc.HasValue ? pc.Value : 0;
                     s.DgpuName = Str(inv, "dgpu_name");
                     s.BiosVersion = Str(inv, "bios_version");
                     s.Host = Str(inv, "host");
@@ -558,28 +577,65 @@ namespace LegionApp
         // Mode mappings confirmed on BIOS RYCN29WW by toggling in Legion Space.
         private static string PowerModeText(int? raw)
         {
-            if (!raw.HasValue) return "—";
+            string n = PowerModeName(raw);
+            return n.Length == 0 ? "—" : n.ToUpperInvariant();
+        }
+
+        /// <summary>LENOVO_GAMEZONE_DATA.GetSmartFanMode, i.e. the Fn+Q mode.
+        /// 224 is "Extreme", which newer Legion BIOSes add above Performance; it
+        /// has not been seen on this one but costs nothing to name.</summary>
+        internal static string PowerModeName(int? raw)
+        {
+            if (!raw.HasValue) return "";
             switch (raw.Value)
             {
-                case 1: return "QUIET";
-                case 2: return "BALANCED";
-                case 3: return "PERFORMANCE";
+                case 1: return "Quiet";
+                case 2: return "Balanced";
+                case 3: return "Performance";
+                case 224: return "Extreme";
                 case 0:
-                case 255: return "CUSTOM";
-                default: return "MODE " + raw.Value.ToString(CultureInfo.InvariantCulture);
+                case 255: return "Custom";
+                default: return "Mode " + raw.Value.ToString(CultureInfo.InvariantCulture);
             }
         }
 
+        internal static string GpuModeShort(int? raw)
+        {
+            if (!raw.HasValue) return "";
+            switch (raw.Value)
+            {
+                case 0: return "dGPU";
+                case 1: return "Hybrid";
+                case 2: return "Hybrid auto";
+                default: return "";
+            }
+        }
+
+        /// <summary>Map LENOVO_GAMEZONE_DATA.GetIGPUModeStatus to a label.
+        ///
+        /// Established by reading the raw value with Legion Space set to a known
+        /// mode, not from the method's name. The previous mapping was guessed and
+        /// had it backwards: it reported "Hybrid · iGPU off" for a machine sitting
+        /// in dGPU-only mode, and treated 3 as dGPU-only when 3 is not a mode at
+        /// all (IsSupportIGPUMode returns 3 on this BIOS -- a capability bitmask,
+        /// which is probably where the original guess came from).
+        ///
+        /// Confirmed on BIOS RYCN29WW:
+        ///   0  Legion Space showed "dGPU Mode"     -> iGPU disabled
+        ///   1  Legion Space showed "Hybrid Mode"   -> iGPU active
+        ///
+        /// 2 is Lenovo's auto/switchable variant on models that expose it. It has
+        /// not been observed here, so it is labelled without claiming more than is
+        /// known, and anything else is reported as unknown rather than guessed.</summary>
         private static string GpuModeText(int? raw)
         {
             if (!raw.HasValue) return "—";
             switch (raw.Value)
             {
-                case 0: return "Hybrid · iGPU off";
+                case 0: return "dGPU only";
                 case 1: return "Hybrid · iGPU on";
-                case 2: return "Hybrid · iGPU auto";
-                case 3: return "dGPU only";
-                default: return "Hybrid · unknown";
+                case 2: return "Hybrid · auto";
+                default: return "mode " + raw.Value.ToString(CultureInfo.InvariantCulture);
             }
         }
 

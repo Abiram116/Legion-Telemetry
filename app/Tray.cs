@@ -54,6 +54,15 @@ namespace LegionApp
             _px = Math.Max(16, SystemInformation.SmallIconSize.Width);
 
             var menu = new ContextMenuStrip();
+            // Themed to match the dashboard (see CyberMenuRenderer). The drop
+            // shadow is a plain rectangle and would show around the cut corner.
+            menu.Renderer = new CyberMenuRenderer();
+            menu.DropShadowEnabled = false;
+            menu.SizeChanged += delegate { ClipMenuCorner(); };
+
+            var header = new ToolStripLabel("LEGION VITALS");
+            header.Tag = CyberMenuRenderer.HeaderTag;
+            menu.Items.Add(header);
             // The check margin is where ToolStripMenuItem.Checked draws its tick.
             // Turning the image margin off also removes it, so "Start with Windows"
             // looked permanently unchecked even when it was registered.
@@ -76,7 +85,8 @@ namespace LegionApp
             exit.Click += delegate { if (ExitRequested != null) ExitRequested(); };
             menu.Items.Add(exit);
 
-            menu.Opening += delegate { RefreshStartupState(); };
+            menu.Opening += delegate { RefreshStartupState(); ScaleMenuForDpi(); };
+            _menu = menu;
 
             _icon = new NotifyIcon();
             _icon.Icon = appIcon;
@@ -86,6 +96,77 @@ namespace LegionApp
             _icon.DoubleClick += delegate { if (ShowRequested != null) ShowRequested(); };
 
             RefreshStartupState();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        private ContextMenuStrip _menu;
+        private Font _menuFont;
+        private float _menuFontScale = -1f;
+
+        /// <summary>Resize the tray menu's font for the display it is opening on.
+        ///
+        /// Necessary because the app declares PerMonitorV2. That stops Windows
+        /// bitmap-stretching the dashboard, which is what we wanted -- but it also
+        /// means Windows no longer scales ANYTHING for us, and .NET Framework
+        /// WinForms does not rescale ToolStrip fonts on a DPI change by itself.
+        /// The result on a 150% laptop panel was a correctly-sized dashboard next
+        /// to a tray menu rendered at 100%, i.e. tiny.
+        ///
+        /// GetDpiForWindow reports the DPI of the monitor the menu is actually
+        /// appearing on, which is the right question: the tray lives on whichever
+        /// display holds the taskbar, not necessarily the one the window is on.</summary>
+        private void ScaleMenuForDpi()
+        {
+            try
+            {
+                float scale = 1f;
+                if (_menu != null && _menu.IsHandleCreated)
+                {
+                    uint dpi = GetDpiForWindow(_menu.Handle);
+                    if (dpi >= 72) scale = dpi / 96f;
+                }
+                if (scale <= 0f) scale = 1f;
+                if (Math.Abs(scale - _menuFontScale) < 0.01f) return;   // already right
+
+                _menuFontScale = scale;
+                Font old = _menuFont;
+                _menuFont = new Font(MenuFamily(), 10f * scale, FontStyle.Regular, GraphicsUnit.Point);
+                _menu.Font = _menuFont;
+                // Room to breathe: the stock item height was sized for 9pt
+                // Segoe UI and looks cramped with the bigger tag-style header.
+                int v = (int)Math.Round(3 * scale);
+                foreach (ToolStripItem it in _menu.Items)
+                    if (!(it is ToolStripSeparator)) it.Padding = new Padding(0, v, (int)Math.Round(10 * scale), v);
+                if (old != null) old.Dispose();
+            }
+            catch (Exception) { }
+        }
+
+        private static string MenuFamily()
+        {
+            try { using (new FontFamily("Bahnschrift")) return "Bahnschrift"; }
+            catch (ArgumentException) { return "Segoe UI"; }
+        }
+
+        /// <summary>Cut the menu's top-right and bottom-left corners to the same
+        /// chamfer as the dashboard's panels.</summary>
+        private void ClipMenuCorner()
+        {
+            try
+            {
+                Rectangle r = _menu.ClientRectangle;
+                if (r.Width <= 0 || r.Height <= 0) return;
+                using (var path = Render.Chamfer(new RectangleF(0, 0, r.Width, r.Height),
+                                                 CyberMenuRenderer.Cut(_menuFontScale)))
+                {
+                    Region old = _menu.Region;
+                    _menu.Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+            catch (Exception) { }
         }
 
         private void RefreshStartupState()
@@ -156,12 +237,18 @@ namespace LegionApp
             _tip.Length = 0;
             _tip.Append("CPU ").Append(Render.Opt(s.CpuTemp, 0, "°C"))
                 .Append("  ").Append(Render.Opt(s.CpuLoad, 0, "%"));
-            _tip.Append('\n').Append(s.TempSourceLabel());
+            // Fn+Q mode on its own line, since it is the thing most worth a
+            // glance: "Quiet mode · Hybrid".
+            if (s.PowerModeName.Length > 0)
+            {
+                _tip.Append('\n').Append(s.PowerModeName).Append(" mode");
+                if (s.GpuModeShort.Length > 0) _tip.Append(" · ").Append(s.GpuModeShort);
+            }
             if (s.Fans.Count > 0)
                 _tip.Append("\nFan ").Append(s.Fans[0].Rpm.ToString("F0", CultureInfo.InvariantCulture))
                     .Append(" rpm");
             // NotifyIcon.Text throws above 63 characters on older shells.
-            if (_tip.Length > 62) _tip.Length = 62;
+            if (_tip.Length > 63) _tip.Length = 63;
             return _tip.ToString();
         }
 
@@ -244,11 +331,138 @@ namespace LegionApp
         {
             _icon.Visible = false;
             _icon.Dispose();
+            if (_menuFont != null) _menuFont.Dispose();
             if (_fontBig != null) _fontBig.Dispose();
             if (_fontSmall != null) _fontSmall.Dispose();
             if (_current != null) _current.Dispose();
             if (_currentHandle != IntPtr.Zero) DestroyIcon(_currentHandle);
             if (_pendingHandle != IntPtr.Zero) DestroyIcon(_pendingHandle);
+        }
+    }
+
+    /// <summary>Dark neon renderer for the tray menu, matching the dashboard:
+    /// panel-coloured background, a lit yellow edge along the cut corner, a
+    /// yellow-tinted highlight bar on hover, and a cyan check mark.</summary>
+    internal sealed class CyberMenuRenderer : ToolStripRenderer
+    {
+        public static readonly object HeaderTag = new object();
+
+        public static float Cut(float scale) { return 10f * Math.Max(1f, scale); }
+
+        private static float ScaleOf(ToolStrip ts)
+        {
+            return ts.Font.SizeInPoints / 10f;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            Rectangle r = e.AffectedBounds;
+            using (var b = new LinearGradientBrush(new Rectangle(r.X, r.Y - 1, r.Width, r.Height + 2),
+                                                   Palette.PanelTop, Palette.Panel, 90f))
+                e.Graphics.FillRectangle(b, r);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float S = Math.Max(1f, ScaleOf(e.ToolStrip));
+            var r = new RectangleF(0.5f, 0.5f, e.ToolStrip.Width - 1.5f, e.ToolStrip.Height - 1.5f);
+            float c = Cut(S);
+            using (var path = Render.Chamfer(r, c))
+            using (var pen = new Pen(Palette.A(150, Palette.Yellow), 1.2f * S))
+                g.DrawPath(pen, path);
+            using (var lit = new Pen(Palette.Yellow, 2f * S))
+            {
+                g.DrawLine(lit, r.Right - c - 40f * S, r.Y + 0.5f, r.Right - c, r.Y + 0.5f);
+                g.DrawLine(lit, r.Right - c, r.Y + 0.5f, r.Right, r.Y + c);
+            }
+            using (var lit = new Pen(Palette.A(150, Palette.Cyan), 2f * S))
+                g.DrawLine(lit, r.X, r.Bottom - c, r.X + c, r.Bottom);
+        }
+
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+        {
+            // Nothing: the check margin shares the menu background.
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            float S = Math.Max(1f, ScaleOf(e.ToolStrip));
+            var r = new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+            using (var b = new SolidBrush(Palette.A(34, Palette.Yellow)))
+                e.Graphics.FillRectangle(b, r);
+            using (var b = new SolidBrush(Palette.Yellow))
+                e.Graphics.FillRectangle(b, r.X, r.Y, (int)Math.Round(3 * S), r.Height);
+        }
+
+        protected override void OnRenderLabelBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (e.Item.Tag != HeaderTag) return;
+            // The header as a slanted tag, like the panel titles on the dashboard.
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float S = Math.Max(1f, ScaleOf(e.ToolStrip));
+            SizeF ts = g.MeasureString(e.Item.Text, e.Item.Font);
+            float h = ts.Height + 2f * S, w = ts.Width + 10f * S, sk = h * 0.45f;
+            float x = 6f * S, y = (e.Item.Height - h) / 2f;
+            using (var b = new SolidBrush(Palette.Yellow))
+                g.FillPolygon(b, new PointF[] {
+                    new PointF(x, y), new PointF(x + w + sk, y),
+                    new PointF(x + w, y + h), new PointF(x, y + h) });
+            using (var hatch = new Pen(Palette.A(120, Palette.Yellow), 2f * S))
+                for (int i = 0; i < 3; i++)
+                {
+                    float hx = x + w + sk + 6f * S + i * 6f * S;
+                    g.DrawLine(hatch, hx + sk * 0.7f, y + 3f * S, hx, y + h - 3f * S);
+                }
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (e.Item.Tag == HeaderTag)
+            {
+                float S = Math.Max(1f, ScaleOf(e.ToolStrip));
+                SizeF ts = e.Graphics.MeasureString(e.Text, e.TextFont);
+                float h = ts.Height + 2f * S;
+                e.Graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (var b = new SolidBrush(Palette.Ink))
+                    e.Graphics.DrawString(e.Text, e.TextFont, b, 11f * S, (e.Item.Height - h) / 2f + 1f * S);
+                return;
+            }
+            e.TextColor = !e.Item.Enabled ? Palette.Faint
+                        : e.Item.Selected ? Palette.Yellow : Palette.Fg;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (var pen = new Pen(Palette.Edge, 1f))
+                e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = e.ImageRectangle;
+            float S = Math.Max(1f, ScaleOf(e.ToolStrip));
+            using (var pen = new Pen(Palette.Cyan, 2f * S))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(r.X + r.Width * 0.18f, r.Y + r.Height * 0.52f),
+                    new PointF(r.X + r.Width * 0.42f, r.Y + r.Height * 0.76f),
+                    new PointF(r.X + r.Width * 0.84f, r.Y + r.Height * 0.26f) });
+            }
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = Palette.Dim;
+            base.OnRenderArrow(e);
         }
     }
 }

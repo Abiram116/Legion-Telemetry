@@ -81,7 +81,10 @@ namespace LegionApp
                 //
                 // Nothing here is displayed finer than whole units, so a remainder
                 // of 0.4% of the value cannot change a single rendered pixel.
-                double eps = Math.Abs(t) * 0.004;
+                // 0.8% of the value, floor 0.5. Nothing is rendered finer than
+                // whole units, so a remainder this small cannot move a pixel --
+                // and each frame saved is a full-window repaint not taken.
+                double eps = Math.Abs(t) * 0.008;
                 if (eps < 0.5) eps = 0.5;
 
                 if (Math.Abs(d) < eps)
@@ -97,6 +100,13 @@ namespace LegionApp
 
         /// <summary>Jump everything to its target, for when the window is being
         /// shown and animating in from stale values would look like a glitch.</summary>
+        /// <summary>Drop every slot to zero so the next Steps sweep up to the real
+        /// readings -- the count-up in the window's opening animation.</summary>
+        public void ZeroAll()
+        {
+            for (int i = 0; i < V.Count; i++) _cur[i] = 0;
+        }
+
         public void SnapAll()
         {
             for (int i = 0; i < V.Count; i++) _cur[i] = _tgt[i];

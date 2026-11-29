@@ -14,7 +14,7 @@ OUT_DIR="$HERE/bin"
 mkdir -p "$OUT_DIR"
 
 CSC='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-SOURCES=(Program.cs Dashboard.cs Feed.cs Render.cs Palette.cs Tray.cs Eased.cs StartupEntry.cs Efficiency.cs FastJson.cs AssemblyInfo.cs)
+SOURCES=(Program.cs Dashboard.cs Feed.cs Render.cs Palette.cs Tray.cs Eased.cs StartupEntry.cs Efficiency.cs FastJson.cs PanelProf.cs AssemblyInfo.cs)
 ICON="$HERE/LegionVitals.ico"
 MANIFEST="$HERE/LegionVitals.exe.manifest"
 

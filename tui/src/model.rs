@@ -208,8 +208,6 @@ pub struct Frame {
     pub ram_dimm_temp_c: Option<f64>,
     pub ssd_power_on_hours: Option<i64>,
     #[serde(default)]
-    pub lhm_available: bool,
-    #[serde(default)]
     pub fans: Vec<Fan>,
     pub fan_min_rpm: Option<f64>,
     pub fan_max_rpm: Option<f64>,
@@ -231,11 +229,10 @@ impl Frame {
         if let Some(t) = self.cpu_die_temp_c {
             // The collector already picked the best available source and told us
             // which one it was, so the label is never a guess made here.
-            // Labels name the actual source. Only LHM is true die silicon; the EC
-            // zone and TZ01 are heatsink-coupled and read below Tctl, so calling
+            // Labels name the actual source. The EC zone and TZ01 are
+            // heatsink-coupled and read below true die Tctl, so calling
             // either one "CPU temp" without qualification would overstate them.
             let label = match self.cpu_temp_source.as_str() {
-                "lhm-tctl" => "Tctl/Tdie",
                 "ec-zone4" => "EC zone 4",
                 "acpi-tz01" => "TZ01",
                 _ => "sensor",

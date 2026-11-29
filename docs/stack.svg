@@ -21,7 +21,7 @@
     <text x="48" y="120" font-size="12" fill="#8891A8">PDH counters</text>
     <text x="48" y="140" font-size="12" fill="#8891A8">NVML (NVIDIA)</text>
     <text x="48" y="160" font-size="12" fill="#8891A8">Lenovo EC · WMI</text>
-    <text x="48" y="180" font-size="12" fill="#8891A8">LibreHardwareMonitor</text>
+    <text x="48" y="180" font-size="12" fill="#8891A8">PnP power state</text>
 
     <line x1="212" y1="129" x2="256" y2="129" stroke="#6B728A" stroke-width="1.6" marker-end="url(#arrow)"/>
 

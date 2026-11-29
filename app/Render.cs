@@ -44,39 +44,205 @@ namespace LegionApp
                 g.FillPath(b, path);
         }
 
-        /// <summary>A titled panel. Returns the inner content rectangle.
-        ///
-        /// The title sits in a filled chip on the top edge, echoing the terminal
-        /// UI, so titles read as labels attached to the frame rather than as
-        /// another line of content competing with the data.</summary>
+        // ------------------------------------------------------------ panel chrome
+        //
+        // Panel frames, title tags, the backdrop grid and the scanline texture are
+        // the most expensive things on screen to draw (antialiased paths, glow
+        // passes, hundreds of hairlines) and none of them change from one second
+        // to the next. So they are painted ONCE into a cached bitmap and each
+        // frame only blits that and draws the live values over it.
+        //
+        // The mechanism: while a frame is painted with ChromeDeferred set, Panel()
+        // draws nothing -- it only records where each frame goes and returns the
+        // content rectangle. The dashboard compares that record with the one the
+        // cache was built from, and rebuilds the cache only when the layout moved.
+
+        /// <summary>One recorded panel frame.</summary>
+        internal struct PanelSpec
+        {
+            public RectangleF Rect;
+            public string Title;
+            public Color Accent;
+            public bool Hero;
+        }
+
+        public static bool ChromeDeferred;
+        public static readonly System.Collections.Generic.List<PanelSpec> Recorded =
+            new System.Collections.Generic.List<PanelSpec>(16);
+
+        // Title-tag geometry depends only on the font, so it is measured once per
+        // font rather than per panel per frame.
+        private static Font _tagFont;
+        private static float _tagH;
+
+        private static float TagHeight(Graphics g, Font f)
+        {
+            if (!ReferenceEquals(f, _tagFont))
+            {
+                _tagFont = f;
+                _tagH = g.MeasureString("CPU", f).Height;
+            }
+            return _tagH;
+        }
+
+        /// <summary>A titled panel. Returns the inner content rectangle.</summary>
         public static RectangleF Panel(Graphics g, RectangleF r, string title, Color accent,
                                        Font titleFont, float scale, bool hero)
         {
-            float radius = 10f * scale;
-            using (var path = RoundRect(r, radius))
-            {
-                using (var b = new SolidBrush(hero ? Palette.PanelHi : Palette.Panel))
-                    g.FillPath(b, path);
-                using (var pen = new Pen(hero ? accent : Palette.Track, hero ? 1.6f * scale : 1f * scale))
-                    g.DrawPath(pen, path);
-            }
-
             float pad = 12f * scale;
             float chipY = r.Y + 8f * scale;
-            float textTop = chipY;
+            float textTop = string.IsNullOrEmpty(title)
+                ? chipY
+                : chipY + TagHeight(g, titleFont) + 2f * scale;
 
-            if (!string.IsNullOrEmpty(title))
+            if (ChromeDeferred)
             {
-                SizeF ts = g.MeasureString(title, titleFont);
-                var chip = new RectangleF(r.X + pad, chipY, ts.Width + 12f * scale, ts.Height + 2f * scale);
-                FillRound(g, chip, 4f * scale, accent);
-                using (var b = new SolidBrush(Palette.Ink))
-                    g.DrawString(title, titleFont, b, chip.X + 6f * scale, chip.Y + 1f * scale);
-                textTop = chip.Bottom;
+                var spec = new PanelSpec();
+                spec.Rect = r; spec.Title = title; spec.Accent = accent; spec.Hero = hero;
+                Recorded.Add(spec);
+            }
+            else
+            {
+                DrawPanelChrome(g, r, title, accent, titleFont, scale, hero);
             }
 
             return new RectangleF(r.X + pad, textTop + 8f * scale,
                                   r.Width - pad * 2, r.Bottom - (textTop + 8f * scale) - pad);
+        }
+
+        /// <summary>Frame outline with the top-right and bottom-left corners cut
+        /// off -- the angled-HUD silhouette.</summary>
+        public static GraphicsPath Chamfer(RectangleF r, float c)
+        {
+            var p = new GraphicsPath();
+            if (c * 2 > Math.Min(r.Width, r.Height)) c = Math.Min(r.Width, r.Height) / 2f;
+            p.AddPolygon(new PointF[] {
+                new PointF(r.X, r.Y),
+                new PointF(r.Right - c, r.Y),
+                new PointF(r.Right, r.Y + c),
+                new PointF(r.Right, r.Bottom),
+                new PointF(r.X + c, r.Bottom),
+                new PointF(r.X, r.Bottom - c),
+            });
+            return p;
+        }
+
+        /// <summary>The full frame: gradient fill, resting edge, a lit accent
+        /// along the top and around the cut corner, the slanted title tag, and for
+        /// hero cards a neon glow. Only ever called while building the cache.</summary>
+        public static void DrawPanelChrome(Graphics g, RectangleF r, string title, Color accent,
+                                           Font titleFont, float scale, bool hero)
+        {
+            float S = scale;
+            float c = (hero ? 16f : 12f) * S;
+            using (GraphicsPath path = Chamfer(r, c))
+            {
+                if (hero)
+                {
+                    // Glow: the same outline at decreasing width and increasing
+                    // opacity. Three passes reads as light, not as a thick line.
+                    using (var p1 = new Pen(Palette.A(12, accent), 9f * S))
+                        g.DrawPath(p1, path);
+                    using (var p2 = new Pen(Palette.A(28, accent), 4.5f * S))
+                        g.DrawPath(p2, path);
+                }
+
+                using (var fill = new LinearGradientBrush(
+                           new RectangleF(r.X, r.Y - 1, r.Width, r.Height + 2),
+                           hero ? Palette.A(255, Palette.PanelTop) : Palette.PanelTop,
+                           Palette.Panel, 90f))
+                    g.FillPath(fill, path);
+
+                using (var edge = new Pen(hero ? Palette.A(165, accent) : Palette.Edge,
+                                          (hero ? 1.4f : 1f) * S))
+                    g.DrawPath(edge, path);
+            }
+
+            // Lit accent: the cut corner and a run along the top edge, so every
+            // panel carries its colour even where the border is at rest.
+            using (var lit = new Pen(Palette.A(210, accent), 2f * S))
+            {
+                g.DrawLine(lit, r.Right - c - 70f * S, r.Y, r.Right - c, r.Y);
+                g.DrawLine(lit, r.Right - c, r.Y, r.Right, r.Y + c);
+            }
+            using (var lit = new Pen(Palette.A(150, accent), 2f * S))
+                g.DrawLine(lit, r.X, r.Bottom - c, r.X + c, r.Bottom);
+
+            // Corner tick at bottom right: a small L, the classic HUD bracket.
+            using (var tick = new Pen(Palette.A(170, accent), 1.4f * S))
+            {
+                float t = 9f * S;
+                g.DrawLine(tick, r.Right - 4f * S - t, r.Bottom - 4f * S, r.Right - 4f * S, r.Bottom - 4f * S);
+                g.DrawLine(tick, r.Right - 4f * S, r.Bottom - 4f * S - t, r.Right - 4f * S, r.Bottom - 4f * S);
+            }
+
+            if (string.IsNullOrEmpty(title)) return;
+
+            // Slanted tag: a filled parallelogram-ended label in the accent colour
+            // with dark text, followed by three hatch strokes.
+            float pad = 12f * S;
+            float chipY = r.Y + 8f * S;
+            SizeF ts = g.MeasureString(title, titleFont);
+            float h = ts.Height + 2f * S;
+            float w = ts.Width + 14f * S;
+            float sk = h * 0.45f;
+            float x = r.X + pad;
+            var tag = new PointF[] {
+                new PointF(x, chipY),
+                new PointF(x + w + sk, chipY),
+                new PointF(x + w, chipY + h),
+                new PointF(x, chipY + h),
+            };
+            using (var b = new SolidBrush(accent))
+                g.FillPolygon(b, tag);
+            using (var b = new SolidBrush(Palette.Ink))
+                g.DrawString(title, titleFont, b, x + 6f * S, chipY + 1f * S);
+            using (var hatch = new Pen(Palette.A(120, accent), 2f * S))
+            {
+                float hx = x + w + sk + 6f * S;
+                for (int i = 0; i < 3; i++)
+                {
+                    float xx = hx + i * 6f * S;
+                    g.DrawLine(hatch, xx + sk * 0.7f, chipY + 3f * S, xx, chipY + h - 3f * S);
+                }
+            }
+        }
+
+        /// <summary>The window backdrop: black (unlit on OLED), a faint perspective-
+        /// free grid, and neon corner brackets framing the whole dashboard.</summary>
+        public static void DrawBackdrop(Graphics g, Size size, float S)
+        {
+            g.Clear(Palette.Bg);
+            float step = 36f * S;
+            using (var pen = new Pen(Palette.Grid, 1f))
+            {
+                for (float x = step; x < size.Width; x += step) g.DrawLine(pen, x, 0, x, size.Height);
+                for (float y = step; y < size.Height; y += step) g.DrawLine(pen, 0, y, size.Width, y);
+            }
+            float m = 4f * S, L = 26f * S;
+            using (var pen = new Pen(Palette.A(120, Palette.Cyan), 1.5f * S))
+            {
+                g.DrawLine(pen, m, m, m + L, m); g.DrawLine(pen, m, m, m, m + L);
+                float rr = size.Width - m, bb = size.Height - m;
+                g.DrawLine(pen, rr - L, bb, rr, bb); g.DrawLine(pen, rr, bb - L, rr, bb);
+            }
+            using (var pen = new Pen(Palette.A(120, Palette.Magenta), 1.5f * S))
+            {
+                float rr = size.Width - m, bb = size.Height - m;
+                g.DrawLine(pen, rr - L, m, rr, m); g.DrawLine(pen, rr, m, rr, m + L);
+                g.DrawLine(pen, m, bb, m + L, bb); g.DrawLine(pen, m, bb - L, m, bb);
+            }
+        }
+
+        /// <summary>CRT scanlines over the panels only. Over pure black they would
+        /// be invisible anyway, and on OLED would light pixels for nothing.</summary>
+        public static void DrawScanlines(Graphics g, RectangleF r, float S)
+        {
+            float step = Math.Max(3f, (float)Math.Round(3f * S));
+            using (var pen = new Pen(Color.FromArgb(70, 0, 0, 0), 1f))
+            {
+                for (float y = r.Y + 1; y < r.Bottom; y += step) g.DrawLine(pen, r.X, y, r.Right, y);
+            }
         }
 
         /// <summary>Horizontal gauge whose fill colour varies along its length,
@@ -222,6 +388,7 @@ namespace LegionApp
             // "zero" and "no data".
             using (var pen = new Pen(Palette.Track, 1f))
             {
+                pen.DashStyle = DashStyle.Dot;
                 for (int i = 1; i < 4; i++)
                 {
                     float y = r.Y + r.Height * i / 4f;
@@ -251,12 +418,18 @@ namespace LegionApp
 
             using (var grad = new LinearGradientBrush(
                        new RectangleF(r.X, r.Y, r.Width, r.Height + 1),
-                       Color.FromArgb(170, color), Color.FromArgb(20, color), 90f))
+                       Color.FromArgb(130, color), Color.FromArgb(0, color), 90f))
                 g.FillPolygon(grad, pts);
 
             // Redraw the trace itself so the top edge stays crisp over the fade.
             var line = new PointF[n];
             Array.Copy(pts, line, n);
+            // Neon trace: a wide faint stroke under a thin bright one.
+            using (var glow = new Pen(Color.FromArgb(38, color), 5f * scaleF))
+            {
+                glow.LineJoin = LineJoin.Round;
+                g.DrawLines(glow, line);
+            }
             using (var pen = new Pen(color, 1.6f * scaleF))
             {
                 pen.LineJoin = LineJoin.Round;
@@ -316,6 +489,14 @@ namespace LegionApp
                                      Font unitFont, Color c, float x, float y)
         {
             SizeF vs = MeasureTight(g, value, big);
+            // Chromatic split: a magenta copy nudged left and a cyan copy nudged
+            // right, under the real numeral -- the signature "glitch" edge. Two
+            // extra text draws on four numbers; everything else is cached.
+            float o = Math.Max(1f, big.Size * 0.035f);
+            using (var b = new SolidBrush(Color.FromArgb(95, Palette.Magenta)))
+                g.DrawString(value, big, b, x - o, y, TightFmt);
+            using (var b = new SolidBrush(Color.FromArgb(95, Palette.Cyan)))
+                g.DrawString(value, big, b, x + o, y, TightFmt);
             using (var b = new SolidBrush(c))
                 g.DrawString(value, big, b, x, y, TightFmt);
             float w = vs.Width;

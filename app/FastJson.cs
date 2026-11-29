@@ -68,7 +68,7 @@ namespace LegionApp
         }
 
         /// <summary>String value, unescaped only for the plain case. The tray
-        /// frame's strings are short identifiers ("lhm-tctl") with no escapes, so
+        /// frame's strings are short identifiers ("ec-zone4") with no escapes, so
         /// a backslash is treated as end-of-interest rather than decoded.</summary>
         public static string Str(string s, string needle)
         {

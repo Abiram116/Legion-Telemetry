@@ -26,6 +26,8 @@ namespace LegionApp
 {
     internal sealed class AppContext_ : ApplicationContext
     {
+        private EventWaitHandle _showSignal;
+        private RegisteredWaitHandle _showWait;
         // Cadence when the dashboard is on screen versus tucked away. The hidden
         // figures are the whole reason the control channel exists.
         private const int VisibleIntervalMs = 1000;
@@ -58,6 +60,25 @@ namespace LegionApp
             _collectorProc = null;
 
             _window = new Dashboard(_feed);
+            // Create the window's handle now, while hidden. Everything that
+            // arrives on another thread (frames, the "open" signal from a second
+            // launch) is marshalled with BeginInvoke on this handle, and
+            // BeginInvoke fails on a form whose handle does not exist yet --
+            // which is exactly the state after a --tray start.
+            IntPtr forceHandle = _window.Handle;
+
+            // A second launch signals this to open the dashboard. Waited on by
+            // the thread pool's shared wait thread, so it costs no thread of its
+            // own and nothing at all until signalled.
+            _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+            // Kept in a field: a RegisteredWaitHandle that becomes garbage is
+            // finalized, and its finalizer cancels the wait -- so after the first
+            // GC (the app forces one on every hide) reopening silently stopped
+            // working.
+            _showWait = ThreadPool.RegisterWaitForSingleObject(_showSignal, delegate
+            {
+                try { _window.BeginInvoke((Action)ShowWindow); } catch (Exception ex) { Dbg.Log("BeginInvoke failed: " + ex.Message); }
+            }, null, Timeout.Infinite, false);
             _window.Icon = appIcon;
             _window.FormClosing += OnWindowClosing;
             _window.VisibleChanged += OnWindowVisibleChanged;
@@ -75,17 +96,25 @@ namespace LegionApp
         {
             // Runs on the feed's reader thread. The tray icon must be touched on the
             // UI thread, so hop across via the window's handle.
-            try
-            {
-                if (_window.IsHandleCreated)
-                    _window.BeginInvoke((Action)UpdateTrayAndWindow);
-                else
-                    UpdateTrayAndWindow();
-            }
+            // Never call UpdateTrayAndWindow here directly: this is not the UI
+            // thread, and NotifyIcon is not thread-safe. (It used to do exactly
+            // that whenever the window had no handle yet, i.e. after a --tray
+            // start; the handle is now created up front.)
+            try { _window.BeginInvoke((Action)UpdateTrayAndWindow); }
             catch (Exception) { }
         }
 
-        private bool _lastProcsWanted = true;
+        /// <summary>What was last SENT on the procs control line, not what was
+        /// last wanted. -1 means "nothing sent yet", so the first real value
+        /// always goes out.
+        ///
+        /// Tracking the wanted value was the bug: showing the window sent
+        /// "procs 0" (the window had not painted yet, so ProcsVisible was still
+        /// false) while this field said true. The first paint then set
+        /// ProcsVisible true, the comparison found true == true, and "procs 1"
+        /// was never sent -- leaving the collector permanently not enumerating
+        /// while the panel that displays it was on screen.</summary>
+        private int _lastProcsSent = -1;
         private int _hiddenFrames;
 
         private void UpdateTrayAndWindow()
@@ -113,15 +142,21 @@ namespace LegionApp
 
             // The process list appears and disappears with the window size, so keep
             // the collector's most expensive call in step with what is on screen.
-            if (_window.Visible && _window.ProcsVisible != _lastProcsWanted)
+            if (_window.Visible)
             {
-                _lastProcsWanted = _window.ProcsVisible;
-                SendControl("procs " + (_lastProcsWanted ? 1 : 0));
+                int want = _window.ProcsVisible ? 1 : 0;
+                if (want != _lastProcsSent)
+                {
+                    _lastProcsSent = want;
+                    SendControl("procs " + want);
+                }
             }
         }
 
         private void ShowWindow()
         {
+            // Belt and braces: never touch a window that is already gone.
+            if (_window == null || _window.IsDisposed) return;
             if (!_window.Visible) _window.Show();
             if (_window.WindowState == FormWindowState.Minimized)
                 _window.WindowState = FormWindowState.Normal;
@@ -131,9 +166,23 @@ namespace LegionApp
 
         private void OnWindowClosing(object sender, FormClosingEventArgs e)
         {
-            // The X button means "get out of my way", not "quit" — Exit lives in the
-            // tray menu. Cancelling keeps the form alive so reopening is instant.
-            if (e.CloseReason == CloseReason.UserClosing)
+            // Closing the window means "get out of my way", not "quit" — Exit
+            // lives in the tray menu. Cancelling keeps the form alive so
+            // reopening is instant.
+            //
+            // This used to cancel only for CloseReason.UserClosing, which WinForms
+            // reports only for the X button and Alt+F4. A plain WM_CLOSE from
+            // anywhere else (another program, an automation tool, some shell
+            // paths) arrives as CloseReason.TaskManagerClosing -- and went through, disposing
+            // the dashboard, so the next "Open dashboard" crashed with
+            // ObjectDisposedException. Now only a real exit or Windows shutting
+            // down is allowed to close it.
+            // Note TaskManagerClosing is NOT in the list: WinForms reports any
+            // WM_CLOSE that did not come through the system menu that way,
+            // which is how the dashboard was being destroyed. If Task Manager
+            // really wants it gone, its End task terminates the process anyway.
+            bool mustClose = _exiting || e.CloseReason == CloseReason.WindowsShutDown;
+            if (!mustClose)
             {
                 e.Cancel = true;
                 _window.Hide();
@@ -194,7 +243,17 @@ namespace LegionApp
             // frame -- which the reader then decodes without allocating.
             SendControl("lite " + (visible ? 0 : 1));
             SendControl("tray " + (visible ? 0 : 1));
-            if (visible) SendControl("procs " + (_window.ProcsVisible ? 1 : 0));
+            // Showing the window: ask for processes straight away rather than
+            // reading ProcsVisible, which still reflects the LAST paint and is
+            // false on first show. The panel is displayed at almost every window
+            // size, so 1 is the right assumption, and the frame handler above
+            // corrects it on the next tick if this layout does not show it.
+            //
+            // Hiding: forget what was sent. Tray mode ignores procs entirely, so
+            // the next show must re-send rather than assume the collector still
+            // agrees.
+            if (visible) { SendControl("procs 1"); _lastProcsSent = 1; }
+            else _lastProcsSent = -1;
             // All three scheduling knobs follow visibility together, and all
             // three are deliberately OFF while the window is open.
             //
@@ -219,8 +278,11 @@ namespace LegionApp
             catch (Exception) { }
         }
 
+        private bool _exiting;
+
         private void ExitApp()
         {
+            _exiting = true;
             _feed.FrameArrived -= OnFrameArrived;
             _tray.Dispose();
             _feed.Dispose();
@@ -242,6 +304,8 @@ namespace LegionApp
 
     internal static class Program
     {
+        internal const string ShowEventName = @"Local\LegionVitalsShow";
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -270,6 +334,14 @@ namespace LegionApp
             {
                 if (!createdNew)
                 {
+                    // Already running: ask that instance to open its dashboard,
+                    // which is what clicking the Start menu entry should do.
+                    EventWaitHandle show;
+                    if (EventWaitHandle.TryOpenExisting(ShowEventName, out show))
+                    {
+                        using (show) show.Set();
+                        return 0;
+                    }
                     MessageBox.Show("Legion Vitals is already running — look for the pulse icon in the "
                                     + "notification area.", "Legion Vitals",
                                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -338,6 +410,23 @@ namespace LegionApp
             }
             catch (Exception) { }
             return SystemIcons.Application;
+        }
+    }
+
+    /// <summary>Opt-in diagnostics (LEGION_DEBUG=1): appends to
+    /// %TEMP%\LegionVitals.log. Off, it costs one boolean test.</summary>
+    internal static class Dbg
+    {
+        private static readonly bool On = Environment.GetEnvironmentVariable("LEGION_DEBUG") == "1";
+        public static void Log(string msg)
+        {
+            if (!On) return;
+            try
+            {
+                File.AppendAllText(Path.Combine(Path.GetTempPath(), "LegionVitals.log"),
+                    DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg + Environment.NewLine);
+            }
+            catch (Exception) { }
         }
     }
 }

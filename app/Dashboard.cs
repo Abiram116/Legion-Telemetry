@@ -9,6 +9,7 @@
 //     background tray icon costs a fraction of a visible dashboard.
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Windows.Forms;
 
@@ -18,6 +19,9 @@ namespace LegionApp
     {
         private readonly Feed _feed;
         private readonly Eased _ease = new Eased();
+        // The four hero numerals glide on their own easer, so a glide frame only
+        // has to repaint the hero row; every other panel shows snapped values.
+        private readonly Eased _hero = new Eased();
         private readonly Timer _animTimer;
 
         // Fonts are created once. Font construction is a GDI handle allocation, so
@@ -28,6 +32,13 @@ namespace LegionApp
         // as emptiness -- so the whole UI grows with the window, not just the DPI.
         private float _scale = 1f;
         private float _builtForScale = -1f;
+
+        /// <summary>Ease values into place over a few frames, or snap them.
+        ///
+        /// Off by default. Every animation frame is a full-window repaint, and at
+        /// a display-sized window that is ~22 ms of CPU for a visual flourish
+        /// lasting a fraction of a second. Set true to bring the easing back.</summary>
+        private const bool Animate = false;
 
         private long _seenVersion = -1;
         private string _lastSig = "";
@@ -46,14 +57,16 @@ namespace LegionApp
             ForeColor = Palette.Fg;
             StartPosition = FormStartPosition.CenterScreen;
 
-            // Fixed, non-resizable, sized from the display.
+            // Fixed size, chosen from the display it opens on.
             //
-            // A free-resizing window meant every dimension had to look right, and the
-            // awkward ones genuinely did not: bars stretched to absurd lengths, and
-            // panels whose content is a fixed number of rows left large gaps. Picking
-            // one size per screen from a tested ladder means the layout only ever has
-            // to be correct at sizes it was actually designed for.
-            ClientSize = PickWindowSize(DeviceDpi / 96f, Screen.PrimaryScreen);
+            // Briefly made resizable while the sizing was being argued with, but
+            // the actual fault was DPI detection (see Dpi()) rather than the size
+            // being unknowable: once the scale factor is read correctly the
+            // computed size is right, and a free-resizing window would only bring
+            // back the problem it was fixed for originally -- every dimension
+            // having to look right, including the awkward ones, where bars
+            // stretch and fixed-row panels leave holes.
+            ClientSize = PickWindowSize(ScreenScale(Screen.PrimaryScreen), Screen.PrimaryScreen);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             SizeGripStyle = SizeGripStyle.Hide;
@@ -77,77 +90,419 @@ namespace LegionApp
         /// <summary>Scale factor for the current DPI *and* window size, quantised so
         /// a drag-resize does not rebuild fonts on every pixel of movement.</summary>
         /// <summary>The display's scaling factor on its own (1.0 at 96 DPI).</summary>
-        private float Dpi() { return DeviceDpi / 96f; }
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hWnd);
 
-        private float TargetScale()
+        [System.Runtime.InteropServices.DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int type, out uint dpiX, out uint dpiY);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(Point pt, uint flags);
+
+        /// <summary>The real scale factor, asked of Win32 rather than of WinForms.
+        ///
+        /// Form.DeviceDpi is the obvious source and it is wrong here: on a 150%
+        /// panel it kept returning 96 while GetDpiForWindow on the very same
+        /// window returned 144. .NET Framework gates that property behind its own
+        /// high-DPI opt-in, which depends on the declared target framework and on
+        /// config keys csc.exe does not stamp -- so every size and font was being
+        /// computed as if the display were at 100%, which is why the window came
+        /// out two thirds of its intended size.
+        ///
+        /// GetDpiForWindow has no such conditions: with PerMonitorV2 declared in
+        /// the manifest it reports the DPI of the monitor the window is on, full
+        /// stop.</summary>
+        private float Dpi()
         {
-            float dpi = Dpi();
-            // Measured in logical units so "wide" means the same thing whether the
-            // pixels are large or small.
-            float logicalW = (ClientSize.Width > 0 ? ClientSize.Width : 1080) / dpi;
-            float size = logicalW / 1080f;
-            if (size < 1f) size = 1f;
-            if (size > 1.20f) size = 1.20f;
-            return (float)Math.Round(dpi * size * 20.0) / 20f;   // 0.05 steps
+            try
+            {
+                if (IsHandleCreated)
+                {
+                    uint d = GetDpiForWindow(Handle);
+                    if (d >= 72) return d / 96f;
+                }
+            }
+            catch (Exception) { }
+            return ScreenScale(Screen.FromControl(this));
         }
 
-        /// <summary>Largest layout from the ladder that fits the working area.
+        /// <summary>Scale factor of a display, for use before a window handle
+        /// exists (the constructor has to size the window somehow).</summary>
+        private static float ScreenScale(Screen s)
+        {
+            try
+            {
+                Rectangle b = (s ?? Screen.PrimaryScreen).Bounds;
+                IntPtr mon = MonitorFromPoint(
+                    new Point(b.X + b.Width / 2, b.Y + b.Height / 2), 2 /* NEAREST */);
+                uint dx, dy;
+                if (GetDpiForMonitor(mon, 0 /* EFFECTIVE */, out dx, out dy) == 0 && dx >= 72)
+                    return dx / 96f;
+            }
+            catch (Exception) { }
+            return 1f;   // pre-8.1, or the export is missing
+        }
+
+        // ------------------------------------------------------------- sizing
+        //
+        // ONE layout, scaled uniformly. This replaces a window sized as a
+        // percentage of each screen with a layout that re-flowed to whatever size
+        // came out: the column count, the number of hero cards and which panels
+        // fit were all decided per screen, so every display was effectively a
+        // different layout, and tuning one (the laptop) kept breaking another
+        // (the 27" monitor).
+        //
+        // Now the dashboard is designed once on a fixed LOGICAL canvas -- the
+        // laptop layout, measured and verified with every panel filled and no
+        // gaps -- and each screen gets that same picture at a scale that fits it.
+        // Nothing can be dropped or left blank on one display but not another,
+        // because the arrangement no longer depends on the display at all.
+
+        /// <summary>The design canvas, in logical (96-DPI) pixels: the laptop
+        /// window at 150% (2189x1344 physical) divided by 1.5.</summary>
+        private const float CanvasW = 1459.3f, CanvasH = 896f;
+
+        /// <summary>How far past the display's own scaling a roomy screen may go.
+        /// At 100% the canvas is 1459 px wide, which on a 27" 2560x1440 monitor is
+        /// a smallish window with small type; 1.17x brings it to ~1707x1048 there,
+        /// the same share of the screen it takes on the laptop. On the laptop the
+        /// screen itself is the limit (fit = 1.50), so this never applies.</summary>
+        private const float MaxBoost = 1.17f;
+
+        /// <summary>Share of the working area the window may take.</summary>
+        private const float FitW = 0.855f, FitH = 0.84f;
+
+        /// <summary>Scale for a display: its own DPI factor (up to MaxBoost more on
+        /// a roomy screen), but never larger than fits.
         ///
-        /// The ladder is in LOGICAL units, then scaled by the display's DPI factor.
-        /// That is what makes this behave sensibly across physically different
-        /// screens: 2560x1440 on a 27-inch monitor and on a 14-inch laptop are the
-        /// same pixel count but nothing like the same amount of room. Windows encodes
-        /// the difference as the scaling factor (typically 100% on the monitor,
-        /// 150-200% on the laptop panel), so working in logical units means the
-        /// laptop naturally lands on a smaller rung with physically larger text
-        /// rather than a dense, unreadable one.</summary>
-        /// <summary>Size the window for the display it is actually on.
-        ///
-        /// This used to read Screen.PrimaryScreen unconditionally, which is wrong
-        /// the moment a second display exists: opening on a 15" laptop panel would
-        /// size the window for a 27" desktop monitor's working area and overflow
-        /// the screen it was actually on.</summary>
+        ///   laptop  2560x1600 @150%  fit binds    -> 1.50 -> 2189x1344
+        ///   monitor 2560x1440 @100%  boost binds  -> 1.17 -> 1707x1048
+        ///   1920x1080 @100%          fit binds    -> 0.98 -> 1430x878</summary>
+        private static float FitScale(float dpiScale, Screen screen)
+        {
+            Rectangle wa = (screen ?? Screen.PrimaryScreen).WorkingArea;
+            float fit = Math.Min(wa.Width * FitW / CanvasW, wa.Height * FitH / CanvasH);
+            float k = Math.Min(dpiScale * MaxBoost, fit);
+            // A floor so a tiny screen gets dense rather than illegible; at that
+            // point the working-area clamp in PickWindowSize takes over.
+            return Math.Max(k, 0.7f);
+        }
+
+        /// <summary>The UI scale, taken from the window itself so the canvas
+        /// fills it exactly. Not quantised: a fixed window only changes size on a
+        /// display change, so fonts are not being rebuilt continuously.</summary>
+        private float TargetScale()
+        {
+            Size c = ClientSize;
+            if (c.Width <= 0 || c.Height <= 0) return Dpi();
+            return Math.Min(c.Width / CanvasW, c.Height / CanvasH);
+        }
+
         private static Size PickWindowSize(float dpiScale, Screen screen)
         {
             Rectangle wa = (screen ?? Screen.PrimaryScreen).WorkingArea;
-
-            // Take a proportion of the display rather than the largest rung of a
-            // fixed ladder. The ladder was tuned on one 2560x1440 monitor and
-            // behaved badly everywhere else: on a smaller panel it dropped a whole
-            // step and left a wide margin, and on a larger one it stopped growing
-            // at 1700 logical px and sat marooned in the middle of the screen.
-            //
-            // A proportion of the display, then clamped into a band. The
-            // proportion is what makes it adapt; the upper clamp is what keeps it
-            // a compact, medium-sized window instead of a near-fullscreen one on a
-            // large monitor. 1700x960 logical is the widest the layout gains
-            // anything from -- past that the three columns only stretch.
-            int w = (int)Math.Round(wa.Width * 0.78);
-            int h = (int)Math.Round(wa.Height * 0.78);
-
-            // Below these the panels genuinely cannot be laid out; the layout code
-            // drops to two columns and then one, but there is a floor past which
-            // rows start clipping. Expressed in logical units so the floor means
-            // the same physical size at any scaling.
-            int minW = (int)Math.Round(820 * dpiScale);
-            int minH = (int)Math.Round(620 * dpiScale);
-
-            // Past roughly this width the three columns stop gaining anything and
-            // just stretch, so cap it and let the extra screen stay as desktop.
-            int maxW = (int)Math.Round(1700 * dpiScale);
-            int maxH = (int)Math.Round(960 * dpiScale);
-
-            if (w > maxW) w = maxW;
-            if (h > maxH) h = maxH;
-            if (w < minW) w = minW;
-            if (h < minH) h = minH;
-
-            // Never larger than the screen it is opening on, whatever the clamps
-            // above worked out -- a small high-DPI panel can have a minimum that
-            // exceeds its own working area, and overflowing is worse than dense.
+            float k = FitScale(dpiScale, screen);
+            int w = (int)Math.Round(CanvasW * k, MidpointRounding.AwayFromZero);
+            int h = (int)Math.Round(CanvasH * k, MidpointRounding.AwayFromZero);
+            // Only reachable below the 0.7 floor; overflowing is worse than dense.
             if (w > wa.Width) w = wa.Width;
             if (h > wa.Height) h = wa.Height;
             return new Size(w, h);
+        }
+
+        // ============================================================== motion
+        //
+        // Three effects, each priced by the area it repaints:
+        //
+        //   intro   on every open, ~1.1 s: panels power on one after another
+        //           behind a scan line, the title types itself out, and every
+        //           number and bar counts up from zero. Full-window frames, but
+        //           only for that second.
+        //   glide   each data frame, the four hero numerals ease to their new
+        //           value over ~5 frames. Repaints the hero row only.
+        //   ambient a pulsing LIVE marker (its own ~70x20 px) and a short
+        //           RGB-split glitch on the title every few seconds (title only).
+        //
+        // Everything is off when Windows' "Animation effects" setting is off,
+        // and the timer stops whenever the window is hidden or minimised.
+        private Timer _fx;
+        private bool _introOn, _glideOn;
+        // Waiting for the first FULL frame after opening from the tray (the
+        // collector was sending the tiny tray frame, which has almost nothing a
+        // panel can show). The boot screen covers the gap; the panel power-on
+        // starts the moment real data lands.
+        private bool _bootWait;
+        private readonly System.Diagnostics.Stopwatch _bootClock = new System.Diagnostics.Stopwatch();
+        private readonly System.Diagnostics.Stopwatch _introClock = new System.Diagnostics.Stopwatch();
+        private const float IntroMs = 1100f;
+        private Rectangle _clip;
+        private RectangleF _heroRow, _titleRect, _liveRect;
+        private string _title = "";
+        private int _glitchFrames;
+        private long _nextGlitchMs;
+        private readonly Random _rng = new Random();
+        private readonly bool _motion = AnimationsEnabled();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SystemParametersInfo(uint action, uint param, ref bool value, uint ini);
+
+        /// <summary>Windows' own "Animation effects" switch (Settings >
+        /// Accessibility > Visual effects). Respected rather than overridden.</summary>
+        private static bool AnimationsEnabled()
+        {
+            try
+            {
+                bool on = true;
+                if (SystemParametersInfo(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, ref on, 0)) return on;
+            }
+            catch (Exception) { }
+            return true;
+        }
+
+        private void KickFx(bool fast)
+        {
+            if (!_motion || !Visible || WindowState == FormWindowState.Minimized) return;
+            if (_fx == null)
+            {
+                _fx = new Timer();
+                _fx.Tick += OnFxTick;
+            }
+            int want = fast ? 33 : 90;
+            if (_fx.Interval != want) _fx.Interval = want;
+            if (!_fx.Enabled) _fx.Start();
+        }
+
+        private void StopFx()
+        {
+            if (_fx != null) _fx.Stop();
+            _introOn = false;
+            _glideOn = false;
+            _bootWait = false;
+        }
+
+        private void StartIntro()
+        {
+            if (!_motion) return;
+            _ease.ZeroAll();
+            _hero.ZeroAll();
+            Snapshot cur; History hh;
+            _feed.Read(out cur, out hh);
+            _bootWait = !_feed.Connected || cur.IsTray;
+            _bootClock.Restart();
+            _introOn = true;
+            _glideOn = true;
+            _introClock.Restart();
+            _nextGlitchMs = Environment.TickCount + 4000;
+            KickFx(true);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (WindowState == FormWindowState.Minimized) StopFx();
+            else if (Visible && _motion) KickFx(false);
+        }
+
+        private void OnFxTick(object sender, EventArgs e)
+        {
+            if (!Visible || WindowState == FormWindowState.Minimized) { StopFx(); return; }
+            bool fast = false;
+
+            if (_bootWait)
+            {
+                // Never strand the user on the boot screen: 2.5 s is the cap even
+                // if the collector is slow to send a full frame.
+                if (_bootClock.ElapsedMilliseconds > 2500) EndBootWait();
+                Invalidate();
+                KickFx(true);
+                return;
+            }
+
+            if (_introOn)
+            {
+                _ease.Step(0.14);
+                _hero.Step(0.14);
+                if (_introClock.ElapsedMilliseconds >= IntroMs)
+                {
+                    _introOn = false;
+                    _ease.SnapAll();
+                }
+                Invalidate();
+                KickFx(true);
+                return;
+            }
+
+            if (_glideOn)
+            {
+                _glideOn = _hero.Step(0.42);
+                Invalidate(Rectangle.Inflate(Rectangle.Ceiling(_heroRow), 2, 2));
+                fast = _glideOn;
+            }
+
+            // Ambient: the LIVE pulse.
+            if (!_liveRect.IsEmpty) Invalidate(Rectangle.Ceiling(_liveRect));
+
+            // The occasional title glitch: five frames of jittered RGB split.
+            int now = Environment.TickCount;
+            if (_glitchFrames == 0 && now - _nextGlitchMs >= 0)
+            {
+                _glitchFrames = 5;
+                _nextGlitchMs = now + 6000 + _rng.Next(4000);
+            }
+            if (_glitchFrames > 0)
+            {
+                _glitchFrames--;
+                if (!_titleRect.IsEmpty) Invalidate(Rectangle.Ceiling(_titleRect));
+                fast = true;
+            }
+
+            KickFx(fast);
+        }
+
+        private void EndBootWait()
+        {
+            _bootWait = false;
+            _ease.ZeroAll();
+            _hero.ZeroAll();
+            _introClock.Restart();
+        }
+
+        /// <summary>Boot screen: the title glitching in the middle of the black
+        /// window, a status line, a segmented progress bar and a scan line.</summary>
+        private void DrawBootScreen(Graphics g)
+        {
+            float S = _scale;
+            int W = ClientSize.Width, H = ClientSize.Height;
+            g.Clear(Palette.Bg);
+            long ms = _bootClock.ElapsedMilliseconds;
+
+            string title = "LEGION VITALS";
+            SizeF ts = g.MeasureString(title, _fHuge);
+            float x = (W - ts.Width) / 2f, y = H * 0.40f - ts.Height / 2f;
+            float o = ((ms / 90) % 3 == 0 ? 4f : 1.5f) * S;
+            Render.Text(g, title, _fHuge, Palette.A(110, Palette.Magenta), x - o, y);
+            Render.Text(g, title, _fHuge, Palette.A(110, Palette.Cyan), x + o, y);
+            Render.Text(g, title, _fHuge, Palette.Yellow, x, y);
+
+            string[] steps = { "LINKING SENSORS", "READING EC", "WAKING CHARTS" };
+            string st = steps[(int)(ms / 420) % steps.Length]
+                      + new string('.', (int)(ms / 140) % 4);
+            SizeF ss = g.MeasureString(st, _fBody);
+            Render.Text(g, st, _fBody, Palette.Cyan, (W - ss.Width) / 2f, y + ts.Height + 10f * S);
+
+            // Segmented bar that fills over the 2.5 s cap.
+            float bw = 320f * S, bh = 8f * S;
+            var bar = new RectangleF((W - bw) / 2f, y + ts.Height + ss.Height + 26f * S, bw, bh);
+            Render.SegmentBar(g, bar, Math.Min(100.0, ms / 25.0), delegate(double? v) { return Palette.Yellow; }, S);
+
+            // Scan line sweeping down, wrapping.
+            float sy = (ms % 900) / 900f * H;
+            using (var beam = new LinearGradientBrush(new RectangleF(0, sy - 40f * S, W, 40f * S),
+                                                      Color.FromArgb(0, Palette.Cyan),
+                                                      Palette.A(45, Palette.Cyan), 90f))
+                g.FillRectangle(beam, 0, sy - 40f * S, W, 40f * S);
+        }
+
+        /// <summary>The title, with its chromatic split. While glitching the
+        /// split jitters and a slice of the text is displaced sideways; during the
+        /// intro it types itself out.</summary>
+        private void DrawTitle(Graphics g)
+        {
+            if (string.IsNullOrEmpty(_title)) return;
+            float S = _scale;
+            float x = _titleRect.X + 6f * S, y = _titleRect.Y + 1f * S;
+            string t = _title;
+            if (_introOn)
+            {
+                float p = Math.Min(1f, _introClock.ElapsedMilliseconds / (IntroMs * 0.55f));
+                int n = (int)Math.Ceiling(t.Length * p);
+                t = n <= 0 ? "" : t.Substring(0, Math.Min(t.Length, n)) + (n < _title.Length ? "_" : "");
+            }
+            float o = 1.2f * S;
+            float jx = 0f;
+            if (_glitchFrames > 0)
+            {
+                o = (2f + (float)_rng.NextDouble() * 3f) * S;
+                jx = ((float)_rng.NextDouble() - 0.5f) * 4f * S;
+            }
+            Render.Text(g, t, _fBig, Palette.A(_glitchFrames > 0 ? 170 : 95, Palette.Magenta), x - o + jx, y);
+            Render.Text(g, t, _fBig, Palette.A(_glitchFrames > 0 ? 170 : 95, Palette.Cyan), x + o + jx, y);
+            Render.Text(g, t, _fBig, Palette.Yellow, x + jx, y);
+            if (_glitchFrames > 0)
+            {
+                // A horizontal slice torn out and shifted: the scan-line tear.
+                float sh = _titleRect.Height * (0.15f + (float)_rng.NextDouble() * 0.2f);
+                float sy = _titleRect.Y + (float)_rng.NextDouble() * (_titleRect.Height - sh);
+                GraphicsState st = g.Save();
+                g.SetClip(new RectangleF(_titleRect.X, sy, _titleRect.Width, sh));
+                Render.Text(g, t, _fBig, Palette.Cyan, x + (6f + (float)_rng.NextDouble() * 6f) * S, y);
+                g.Restore(st);
+            }
+        }
+
+        /// <summary>A recording-style dot that breathes once every 1.6 s.</summary>
+        private void DrawLive(Graphics g)
+        {
+            if (_liveRect.IsEmpty) return;
+            float S = _scale;
+            double ph = (Environment.TickCount % 1600) / 1600.0;
+            float a = (float)(0.5 + 0.5 * Math.Cos(ph * Math.PI * 2));   // 1 -> 0 -> 1
+            float d = 8f * S;
+            float cx = _liveRect.X + 4f * S, cy = _liveRect.Y + (_liveRect.Height - d) / 2f;
+            using (var halo = new SolidBrush(Palette.A((int)(60 * a), Palette.Magenta)))
+                g.FillEllipse(halo, cx - 3f * S, cy - 3f * S, d + 6f * S, d + 6f * S);
+            using (var dot = new SolidBrush(Palette.A(110 + (int)(145 * a), Palette.Magenta)))
+                g.FillEllipse(dot, cx, cy, d, d);
+            Render.Text(g, "LIVE", _fTiny, Palette.A(150 + (int)(105 * a), Palette.Magenta),
+                        cx + d + 5f * S, _liveRect.Y + 1f * S);
+        }
+
+        /// <summary>The power-on: each panel is revealed top to bottom behind a
+        /// bright scan line, staggered in reading order, with a faint beam
+        /// sweeping the whole window first.</summary>
+        private void DrawIntroOverlay(Graphics g)
+        {
+            float t = _introClock.ElapsedMilliseconds / IntroMs;
+            float S = _scale;
+            var list = Render.Recorded;
+            for (int i = 0; i < list.Count; i++)
+            {
+                RectangleF r = list[i].Rect;
+                float start = 0.08f + i * 0.045f;
+                float p = (t - start) / 0.38f;
+                if (p >= 1f) continue;
+                RectangleF cover = RectangleF.Inflate(r, 7f * S, 7f * S);
+                if (p <= 0f)
+                {
+                    using (var b = new SolidBrush(Palette.Bg)) g.FillRectangle(b, cover);
+                    continue;
+                }
+                // Ease-out so the line decelerates into the bottom edge.
+                float e = 1f - (1f - p) * (1f - p);
+                float ry = r.Y + r.Height * e;
+                using (var b = new SolidBrush(Palette.Bg))
+                    g.FillRectangle(b, cover.X, ry, cover.Width, cover.Bottom - ry);
+                Color acc = list[i].Accent;
+                using (var glow = new SolidBrush(Palette.A(45, acc)))
+                    g.FillRectangle(glow, r.X, ry - 10f * S, r.Width, 10f * S);
+                using (var line = new Pen(acc, 2f * S))
+                    g.DrawLine(line, r.X, ry, r.Right, ry);
+                // Flicker: a panel just powering on blinks once.
+                if (p < 0.12f)
+                    using (var f = new SolidBrush(Palette.A(70, acc)))
+                        g.FillRectangle(f, r.X, r.Y, r.Width, ry - r.Y);
+            }
+            // The opening beam: one fast sweep down the whole window.
+            if (t < 0.35f)
+            {
+                float by = ClientSize.Height * (t / 0.35f);
+                using (var beam = new LinearGradientBrush(new RectangleF(0, by - 60f * S, ClientSize.Width, 60f * S),
+                                                          Color.FromArgb(0, Palette.Cyan),
+                                                          Palette.A(70, Palette.Cyan), 90f))
+                    g.FillRectangle(beam, 0, by - 60f * S, ClientSize.Width, 60f * S);
+                using (var pen = new Pen(Palette.A(200, Palette.Cyan), 1.5f * S))
+                    g.DrawLine(pen, 0, by, ClientSize.Width, by);
+            }
         }
 
         private void BuildFonts()
@@ -155,16 +510,27 @@ namespace LegionApp
             _scale = TargetScale();
             _builtForScale = _scale;
             DisposeFonts();
-            // Segoe UI ships with every supported Windows version, so there is no
-            // font-missing fallback path to worry about.
-            _fHuge = new Font("Segoe UI", 40f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fBig = new Font("Segoe UI", 22f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fBody = new Font("Segoe UI", 15f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fSmall = new Font("Segoe UI", 14f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            // Row labels and values are semibold: at 13px regular they read as greyed
-            // out rather than as secondary, which is what made captions look faded.
-            _fTiny = new Font("Segoe UI Semibold", 13f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fChip = new Font("Segoe UI", 12f * _scale, FontStyle.Bold, GraphicsUnit.Pixel);
+            // Bahnschrift: the DIN-style face Windows has shipped since 2017. Its
+            // squared, condensed numerals are most of the cyberpunk look on their
+            // own. Segoe UI stands in if it is somehow missing, because GDI+
+            // silently substitutes an unrelated face for an unknown family.
+            string reg = HasFamily("Bahnschrift") ? "Bahnschrift" : "Segoe UI";
+            string semi = HasFamily("Bahnschrift SemiBold") ? "Bahnschrift SemiBold" : "Segoe UI Semibold";
+            FontStyle semiStyle = semi.StartsWith("Bahnschrift") ? FontStyle.Regular : FontStyle.Bold;
+            _fHuge = new Font(semi, 42f * _scale, semiStyle, GraphicsUnit.Pixel);
+            _fBig = new Font(semi, 22f * _scale, semiStyle, GraphicsUnit.Pixel);
+            _fBody = new Font(semi, 15f * _scale, semiStyle, GraphicsUnit.Pixel);
+            _fSmall = new Font(reg, 14f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fTiny = new Font(reg, 13.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fChip = new Font(semi, 12.5f * _scale, semiStyle, GraphicsUnit.Pixel);
+            // New fonts mean new tag sizes; the cached chrome is stale.
+            DropChrome();
+        }
+
+        private static bool HasFamily(string name)
+        {
+            try { using (var f = new FontFamily(name)) return true; }
+            catch (ArgumentException) { return false; }
         }
 
         private void DisposeFonts()
@@ -236,6 +602,7 @@ namespace LegionApp
             Snapshot s;
             History h;
             _feed.Read(out s, out h);
+            if (_bootWait && !s.IsTray) EndBootWait();
 
             // Draw-on-demand: if nothing a human could see has changed, skip the
             // repaint entirely. Signature is deliberately built from rounded
@@ -259,9 +626,36 @@ namespace LegionApp
             _ease.Set(V.Fan2, s.Fans.Count > 1 ? (double?)s.Fans[1].Rpm : null);
             _ease.Set(V.SsdTemp, TempPct(s.SsdTemp));
             _ease.Set(V.RamTemp, TempPct(s.RamDimmTemp));
+            _hero.Set(V.CpuTemp, s.CpuTemp);
+            _hero.Set(V.Fan1, s.Fans.Count > 0 ? (double?)s.Fans[0].Rpm : null);
+            _hero.Set(V.Batt, s.BattPct);
+            _hero.Set(V.DgpuLoad, s.DgpuUtil);
+            _hero.Set(V.IgpuLoad, s.IgpuLoad);
 
-            if (changed && !_animTimer.Enabled) _animTimer.Start();
-            if (changed) Invalidate();
+            if (changed)
+            {
+                if (Animate)
+                {
+                    if (!_animTimer.Enabled) _animTimer.Start();
+                }
+                else
+                {
+                    // No easing: one repaint per data frame, which is the floor.
+                    // Measured at the display-sized window (2190x1344 on a 150%
+                    // panel) a full repaint costs ~22 ms, so each extra animation
+                    // frame is real CPU -- easing to a new value cost about three
+                    // repaints where one will do. Data only arrives at 1 Hz, so
+                    // this is 1 paint/s instead of ~3, for motion that lasts a
+                    // tenth of a second.
+                    // During the opening animation the bars are still sweeping up
+                    // from zero; snapping here would cut that short.
+                    if (!_introOn) _ease.SnapAll();
+                }
+                Invalidate();
+                // The hero numerals then glide to their new values in a few
+                // hero-row-only repaints (see OnFxTick).
+                if (_motion) { _glideOn = true; KickFx(true); }
+            }
         }
 
         /// <summary>Compact fingerprint of everything actually rendered, at display
@@ -320,7 +714,12 @@ namespace LegionApp
             // of ~5, so a value change costs roughly 4 repaints rather than the
             // ~10 the old 33 ms / 0.42 pairing needed. Motion still reads as
             // smooth because it is short, not because it is dense.
-            bool moving = _ease.Step(0.72);
+            // 0.85 lands in about two frames. The window is now sized for the
+            // display, which on a 150% panel means ~2.9M pixels per repaint --
+            // roughly double the old default -- so every frame the animation adds
+            // is paid for at double rate. Two frames still reads as movement
+            // rather than a jump, and costs a third of what five did.
+            bool moving = _ease.Step(0.85);
             Invalidate();
             if (!moving) _animTimer.Stop();
         }
@@ -335,17 +734,57 @@ namespace LegionApp
         /// Without this handler PerMonitorV2 would look worse than the old system
         /// awareness: correct pixel density but a layout still measured for the
         /// previous monitor.</summary>
-        protected override void OnDpiChangedAfterParent(EventArgs e)
+        private const int WM_DPICHANGED = 0x02E0;
+        private const int WM_DISPLAYCHANGE = 0x007E;
+        private const int WM_EXITSIZEMOVE = 0x0232;
+
+        /// <summary>Own the window size across DPI and display changes.
+        ///
+        /// WM_DPICHANGED is handled here rather than through WinForms' own
+        /// OnDpiChanged/OnDpiChangedAfterParent for two reasons. The obvious one
+        /// is that those depend on .NET Framework's high-DPI opt-in, which is the
+        /// same plumbing that already proved unreliable here (see Dpi()). The
+        /// important one is what the message means: Windows hands over a
+        /// SUGGESTED rectangle, which is simply the old rectangle multiplied by
+        /// the DPI ratio, and if nothing overrides it that becomes the size.
+        ///
+        /// That is exactly how a window sized 1700x960 for a 100% monitor arrived
+        /// on a 150% laptop panel as 2550x1440 -- almost the whole screen, and a
+        /// size this app would never have chosen. The size has to be recomputed
+        /// from the layout's own rules for the new scale, not scaled from
+        /// whatever it happened to be on the previous display.
+        ///
+        /// WM_DISPLAYCHANGE covers the case with no DPI change at all: unplugging
+        /// a monitor can leave the window sized for a screen that is now gone.</summary>
+        protected override void WndProc(ref Message m)
         {
-            base.OnDpiChangedAfterParent(e);
-            ApplyDpiChange();
+            base.WndProc(ref m);
+            // WM_EXITSIZEMOVE too: dragging between two displays at the SAME scaling
+            // sends no DPI message, but they can still differ in size.
+            if (m.Msg == WM_DPICHANGED || m.Msg == WM_DISPLAYCHANGE || m.Msg == WM_EXITSIZEMOVE)
+                ApplyDpiChange();
         }
+
+        private Size _lastApplied = Size.Empty;
 
         private void ApplyDpiChange()
         {
             try
             {
-                ClientSize = PickWindowSize(DeviceDpi / 96f, Screen.FromControl(this));
+                Size want = PickWindowSize(Dpi(), Screen.FromHandle(Handle));
+                // Guard against re-entry: setting ClientSize can itself produce
+                // further messages, and recomputing the same size in a loop would
+                // pin the UI thread.
+                if (want == _lastApplied && ClientSize == want) return;
+                _lastApplied = want;
+                ClientSize = want;
+                // A window that grew can now hang off the edge of its display;
+                // pull it back inside the working area.
+                Rectangle wa = Screen.FromHandle(Handle).WorkingArea;
+                Rectangle b = Bounds;
+                int nx = Math.Max(wa.Left, Math.Min(b.Left, wa.Right - b.Width));
+                int ny = Math.Max(wa.Top, Math.Min(b.Top, wa.Bottom - b.Height));
+                if (nx != b.Left || ny != b.Top) Location = new Point(nx, ny);
                 BuildFonts();
                 _ease.SnapAll();     // no easing across a resize; it reads as a glitch
                 Invalidate();
@@ -362,11 +801,17 @@ namespace LegionApp
                 // whatever was on screen when it was last hidden.
                 PullFrame();
                 _ease.SnapAll();
+                _hero.SnapAll();
+                StartIntro();
                 Invalidate();
             }
             else
             {
                 _animTimer.Stop();
+                StopFx();
+                // The chrome cache is a full-window bitmap (7-12 MB). Nothing
+                // draws while hidden, so give it back; it rebuilds on first paint.
+                DropChrome();
             }
         }
 
@@ -389,16 +834,117 @@ namespace LegionApp
         // ==================================================== painting
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            // Base implementation would fill with BackColor and then OnPaint fills
-            // again; skipping it removes one full-window blit per frame.
-            using (var b = new SolidBrush(Palette.Bg))
-                e.Graphics.FillRectangle(b, e.ClipRectangle);
+            // OnPaint covers every pixel (the chrome blit is opaque), so the base
+            // fill would only be a wasted full-window pass.
+        }
+
+        // ------------------------------------------------------- chrome cache
+        // See Render.Panel for the mechanism. Everything that does not change
+        // between frames -- backdrop grid, panel frames, glow, title tags,
+        // scanlines -- lives in this bitmap and is copied in with one blit.
+        private Bitmap _chrome;
+        private System.Collections.Generic.List<Render.PanelSpec> _chromeSpecs;
+
+        private void DropChrome()
+        {
+            if (_chrome != null) { _chrome.Dispose(); _chrome = null; }
+            _chromeSpecs = null;
+        }
+
+        private bool ChromeMatches()
+        {
+            if (_chrome == null || _chromeSpecs == null) return false;
+            if (_chrome.Width != ClientSize.Width || _chrome.Height != ClientSize.Height) return false;
+            var rec = Render.Recorded;
+            if (rec.Count != _chromeSpecs.Count) return false;
+            for (int i = 0; i < rec.Count; i++)
+            {
+                Render.PanelSpec a = rec[i], b = _chromeSpecs[i];
+                if (a.Rect != b.Rect || a.Hero != b.Hero || a.Accent != b.Accent
+                    || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)) return false;
+            }
+            return true;
+        }
+
+        private void RebuildChrome()
+        {
+            Size sz = ClientSize;
+            if (sz.Width <= 0 || sz.Height <= 0) return;
+            if (_chrome == null || _chrome.Width != sz.Width || _chrome.Height != sz.Height)
+            {
+                if (_chrome != null) _chrome.Dispose();
+                // Premultiplied ARGB is the format GDI+ composites fastest.
+                _chrome = new Bitmap(sz.Width, sz.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            }
+            using (Graphics cg = Graphics.FromImage(_chrome))
+            {
+                Render.SetupQuality(cg);
+                Render.DrawBackdrop(cg, sz, _scale);
+                foreach (Render.PanelSpec p in Render.Recorded)
+                    Render.DrawPanelChrome(cg, p.Rect, p.Title, p.Accent, _fChip, _scale, p.Hero);
+                cg.SmoothingMode = SmoothingMode.None;
+                foreach (Render.PanelSpec p in Render.Recorded)
+                    Render.DrawScanlines(cg, p.Rect, _scale);
+            }
+            _chromeSpecs = new System.Collections.Generic.List<Render.PanelSpec>(Render.Recorded);
+        }
+
+        private void BlitChrome(Graphics g)
+        {
+            CompositingMode cm = g.CompositingMode;
+            g.CompositingMode = CompositingMode.SourceCopy;   // straight copy, no blending
+            g.DrawImageUnscaled(_chrome, 0, 0);
+            g.CompositingMode = cm;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             Render.SetupQuality(g);
+            if (_bootWait) { DrawBootScreen(g); return; }
+            _clip = e.ClipRectangle;
+
+            // Animation frames invalidate only a small rectangle. Those repaint
+            // from the cached chrome plus just the panels they touch -- no
+            // layout check, no rebuild -- which is what lets the effects run
+            // without paying for a full-window repaint each time.
+            bool partial = _chrome != null && !_introOn
+                           && !_clip.Contains(ClientRectangle);
+            if (partial)
+            {
+                BlitChrome(g);
+                if (_liveRect.Contains(_clip)) { DrawLive(g); return; }
+                if (_titleRect.Contains(_clip)) { DrawTitle(g); return; }
+                PaintRecorded(g);
+                return;
+            }
+            _clip = ClientRectangle;
+
+            bool had = _chrome != null;
+            if (had) BlitChrome(g); else g.Clear(Palette.Bg);
+            PaintRecorded(g);
+            if (!ChromeMatches())
+            {
+                // Layout moved (or first frame): rebuild, then repaint the values
+                // over the new chrome. Happens on size changes and when a panel's
+                // row count changes, not per frame.
+                RebuildChrome();
+                if (_chrome != null) BlitChrome(g);
+                PaintRecorded(g);
+            }
+            if (_introOn) DrawIntroOverlay(g);
+        }
+
+        private void PaintRecorded(Graphics g)
+        {
+            Render.Recorded.Clear();
+            Render.ChromeDeferred = true;
+            try { PaintContent(g); }
+            finally { Render.ChromeDeferred = false; }
+        }
+
+        private void PaintContent(Graphics g)
+        {
             // Cleared here and set by DrawProcs. Assigned directly rather than
             // published at the end of OnPaint, because the wide-layout branch
             // returns early and would skip it.
@@ -423,7 +969,8 @@ namespace LegionApp
 
             // ---- header
             float headerH = 26f * S;
-            DrawHeader(g, new RectangleF(area.X, area.Y, area.Width, headerH), s);
+            var headerR = new RectangleF(area.X, area.Y, area.Width, headerH);
+            if (headerR.IntersectsWith(_clip)) DrawHeader(g, headerR, s);
             float y = area.Y + headerH + pad;
 
             // ---- hero row: four cards
@@ -433,13 +980,15 @@ namespace LegionApp
             // four into a narrow window, show fewer: CPU and COOLING carry the
             // thermal story this tool exists for, then BATTERY, then GPU (which is
             // parked and least informative most of the time).
-            int heroCount = (int)Math.Floor((area.Width / Dpi() + gap) / (250f + gap));
+            int heroCount = (int)Math.Floor((area.Width / S + 12f) / (250f + 12f));
             if (heroCount < 1) heroCount = 1;
             if (heroCount > 4) heroCount = 4;
             float cardW = (area.Width - gap * (heroCount - 1)) / heroCount;
             for (int i = 0; i < heroCount; i++)
             {
                 var cr = new RectangleF(area.X + i * (cardW + gap), y, cardW, heroH);
+                if (i == 0) _heroRow = new RectangleF(area.X, y, area.Width, heroH);
+                if (!cr.IntersectsWith(_clip)) continue;
                 if (i == 0) DrawCpuCard(g, cr, s);
                 else if (i == 1) DrawCoolingCard(g, cr, s);
                 else if (i == 2) DrawBatteryCard(g, cr, s);
@@ -459,7 +1008,7 @@ namespace LegionApp
             // three-column layout it has no physical room for. Deliberately not
             // scaled by _scale, which is itself derived from the width and would make
             // the comparison circular.
-            float logicalW = area.Width / Dpi();
+            float logicalW = area.Width / S;
             int cols = logicalW >= 1420f ? 3 : (logicalW >= 800f ? 2 : 1);
 
             // No special wide-layout grid any more. Aligning three columns into
@@ -467,8 +1016,11 @@ namespace LegionApp
             // beneath it. Columns now pack tightly from the top and each one ends
             // with a panel that can absorb the remaining height, so every column
             // reaches the bottom edge without padding anything out.
-            var plan = BuildColumns(cols, s);
+            // colW first: the PER-CORE panel's height depends on how many cores
+            // fit per row, which depends on the column width. Computing the plan
+            // before the width meant guessing that width, and the guess was wrong.
             float colW = (area.Width - gap * (cols - 1)) / cols;
+            var plan = BuildColumns(cols, s, colW);
             for (int ci = 0; ci < plan.Length; ci++)
             {
                 float cx = area.X + ci * (colW + gap);
@@ -492,7 +1044,7 @@ namespace LegionApp
         /// balancing, so related panels stay together and the layout is predictable
         /// at each breakpoint. Every column gets at least one flexible panel, which
         /// is what prevents dead space at the bottom.</summary>
-        private Slot[][] BuildColumns(int cols, Snapshot s)
+        private Slot[][] BuildColumns(int cols, Snapshot s, float colW)
         {
             Func<P, Slot> mk = delegate(P p)
             {
@@ -507,7 +1059,18 @@ namespace LegionApp
                         sl.Max = 260f * _scale; sl.Flex = true; break;
                     case P.System: sl.Height = SystemHeight(s); sl.Min = sl.Height; break;
                     case P.Cores:
-                        sl.Height = CoresHeight(s, 520f); sl.Min = sl.Height; break;
+                        // The REAL column width, not a 520px guess. With the
+                        // guess the height was reserved for 2 cores per row (8
+                        // rows) while DrawCores laid them out 4 per row at the
+                        // actual width (4 rows), so half the panel was blank --
+                        // and that blank was space the flexible THROUGHPUT panel
+                        // below could have used.
+                        // Physical inner width, matching what DrawCores passes:
+                        // Render.Panel insets by 12*scale on each side, and
+                        // CoresPerRow measures against a 104*scale cell, so both
+                        // sides of this comparison have to be device pixels.
+                        sl.Height = CoresHeight(s, colW - 24f * _scale);
+                        sl.Min = sl.Height; break;
                     // Charts get better with height (more plots); a process list gets
                     // better with height (more rows). Both are marked flexible.
                     // Flexible, but bounded: past a point a taller chart just adds
@@ -614,20 +1177,24 @@ namespace LegionApp
                         kept[i].Height = kept[i].Max > 0 ? Math.Min(want, kept[i].Max) : want;
                     }
                 }
-                // Whatever is still spare -- because this column has no flexible
-                // panel at all, or because the flexible ones hit their Max -- gets
-                // spread EVENLY across every panel here rather than left as a hole
-                // at the bottom of the column.
+                // Anything still spare goes to the LAST flexible panel, which is
+                // the one whose content actually scales with height.
                 //
-                // Evenly, not into the last panel: dumping the whole remainder into
-                // one box is what produced a 640px-tall THROUGHPUT panel holding
-                // 80px of rows. A few extra pixels on each panel reads as breathing
-                // room, and the column still ends flush with the others.
+                // It emphatically does not get spread across every panel: doing
+                // that made each fixed-content box taller than the rows inside it,
+                // so instead of one gap at the bottom of the column there was a
+                // band of dead space inside COMPUTE, THERMAL, PER-CORE and SYSTEM
+                // all at once. A panel that cannot use extra height should not be
+                // given any.
                 float left = availH - SumHeights(kept, gap);
                 if (left > 1f)
                 {
-                    float each = left / kept.Count;
-                    for (int i = 0; i < kept.Count; i++) kept[i].Height += each;
+                    for (int i = kept.Count - 1; i >= 0; i--)
+                    {
+                        if (!kept[i].Flex) continue;
+                        kept[i].Height += left;
+                        break;
+                    }
                 }
             }
 
@@ -635,6 +1202,8 @@ namespace LegionApp
             for (int i = 0; i < kept.Count; i++)
             {
                 var r = new RectangleF(x, cy, w, kept[i].Height);
+                if (!r.IntersectsWith(_clip)) { cy += kept[i].Height + gap; continue; }
+                PanelProf.Begin();
                 switch (kept[i].Panel)
                 {
                     case P.Compute: DrawCompute(g, r, s); break;
@@ -645,6 +1214,7 @@ namespace LegionApp
                     case P.System: DrawSystem(g, r, s); break;
                     case P.Cores: DrawCores(g, r, s); break;
                 }
+                PanelProf.Mark((int)kept[i].Panel);
                 cy += kept[i].Height + gap;
             }
         }
@@ -687,7 +1257,18 @@ namespace LegionApp
             return rows * rowH + PanelChrome() + RowSlack();
         }
 
-        /// <summary>Exact height the PER-CORE grid needs for the given width.</summary>
+        /// <summary>"8 cores · 16 threads", or just the thread count until the
+        /// inventory (which carries the physical count) has arrived.</summary>
+        private static string CoreThreadText(Snapshot s)
+        {
+            int t = s.CpuCores.Length;
+            if (s.CpuPhysCores > 0 && s.CpuPhysCores != t)
+                return s.CpuPhysCores.ToString(CultureInfo.InvariantCulture) + " cores · "
+                     + t.ToString(CultureInfo.InvariantCulture) + " threads";
+            return t.ToString(CultureInfo.InvariantCulture) + " threads";
+        }
+
+        /// <summary>Exact height the PER-THREAD grid needs for the given width.</summary>
         private float CoresHeight(Snapshot s, float width)
         {
             if (s.CpuCores.Length == 0) return 0;
@@ -732,7 +1313,12 @@ namespace LegionApp
         private void DrawCores(Graphics g, RectangleF r, Snapshot s)
         {
             float S = _scale;
-            RectangleF in_ = Render.Panel(g, r, "PER-CORE", Palette.Cyan, _fChip, S, false);
+            // Each bar is a THREAD (logical processor), not a core: the Ryzen AI
+            // 7 350 is 8 cores with SMT, so Windows schedules on 16. Labelled
+            // that way, with the core count beside it, so 16 bars are not read
+            // as 16 cores.
+            RectangleF in_ = Render.Panel(g, r, "PER-THREAD", Palette.Cyan, _fChip, S, false);
+            Render.TextRight(g, CoreThreadText(s), _fTiny, Palette.Faint, r.Right - 12f * S, r.Y + 9f * S);
             if (in_.Height <= 0) return;
             if (s.CpuCores.Length == 0)
             {
@@ -792,7 +1378,11 @@ namespace LegionApp
                 : s.BoardModel.ToUpperInvariant();
 
             var chip = new RectangleF(r.X, r.Y, 22f * S, r.Height - 2f * S);
-            Render.FillRound(g, chip, 4f * S, Palette.Amber);
+            using (var b = new SolidBrush(Palette.Yellow))
+                g.FillPolygon(b, new PointF[] {
+                    new PointF(chip.X, chip.Y), new PointF(chip.Right, chip.Y),
+                    new PointF(chip.Right, chip.Bottom - 6f * S), new PointF(chip.Right - 6f * S, chip.Bottom),
+                    new PointF(chip.X, chip.Bottom) });
             // The same heartbeat that forms the app icon, drawn rather than set
             // as a glyph: the old "⚡" depended on the shell's emoji font and
             // rendered at a different weight and baseline from machine to
@@ -800,17 +1390,21 @@ namespace LegionApp
             DrawPulseMark(g, chip);
 
             float x = chip.Right + 8f * S;
-            Render.Text(g, title, _fBig, Palette.Cyan, x, r.Y - 1f * S);
             SizeF ts = g.MeasureString(title, _fBig);
+            _title = title;
+            _titleRect = new RectangleF(x - 6f * S, r.Y - 2f * S, ts.Width + 12f * S, ts.Height + 2f * S);
+            DrawTitle(g);
             x += ts.Width + 14f * S;
 
             // Provenance badges: which sensor sources are actually live. Without
             // these the temperature on screen is an unlabelled number.
-            x = Badge(g, x, r.Y + 4f * S, "LHM", s.LhmAvailable);
             x = Badge(g, x, r.Y + 4f * S, "EC", s.HelperAvailable);
             x = Badge(g, x, r.Y + 4f * S, "FANS", s.Fans.Count > 0);
+            SizeF ls = g.MeasureString("LIVE", _fTiny);
+            _liveRect = new RectangleF(x, r.Y + 2f * S, 14f * S + ls.Width + 4f * S, ls.Height + 4f * S);
+            DrawLive(g);
 
-            Render.TextRight(g, "up " + Render.Uptime(s.UptimeSec), _fSmall, Palette.Dim,
+            Render.TextRight(g, "UPTIME " + Render.Uptime(s.UptimeSec), _fSmall, Palette.Dim,
                              r.Right, r.Y + 4f * S);
         }
 
@@ -818,7 +1412,7 @@ namespace LegionApp
         {
             float S = _scale;
             Color c = on ? Palette.Green : Palette.Faint;
-            string txt = (on ? "● " : "○ ") + label;
+            string txt = "[" + label + (on ? " ONLINE]" : " OFFLINE]");
             SizeF sz = g.MeasureString(txt, _fTiny);
             Render.Text(g, txt, _fTiny, c, x, y);
             return x + sz.Width + 8f * S;
@@ -840,7 +1434,7 @@ namespace LegionApp
             float footerY = in_.Bottom - stripH - lineH - 2f * S;
 
             string big = s.CpuTemp.HasValue
-                ? Math.Round(_ease.Get(V.CpuTemp)).ToString("F0", CultureInfo.InvariantCulture)
+                ? Math.Round(_hero.Get(V.CpuTemp)).ToString("F0", CultureInfo.InvariantCulture)
                 : "—";
             float bw = Render.BigValue(g, big, "°C", _fHuge, _fBody, c, in_.X, in_.Y);
 
@@ -850,7 +1444,7 @@ namespace LegionApp
                         Palette.Load(s.CpuLoad), tx, in_.Y + 2f * S + lineH);
             string clk = s.CpuClockMhz.HasValue
                 ? (s.CpuClockMhz.Value / 1000.0).ToString("F2", CultureInfo.InvariantCulture) + " GHz"
-                : s.CpuCores.Length + " threads";
+                : CoreThreadText(s);
             string pw = s.CpuPackageW.HasValue ? "  " + Render.Opt(s.CpuPackageW, 1, " W") : "";
             Render.Text(g, clk + pw, _fTiny, Palette.Amber, tx, in_.Y + 2f * S + lineH * 2);
 
@@ -872,7 +1466,7 @@ namespace LegionApp
             float footerY = in_.Bottom - barH - lineH - 2f * S;
 
             string big = rpm.HasValue
-                ? Math.Round(_ease.Get(V.Fan1)).ToString("F0", CultureInfo.InvariantCulture)
+                ? Math.Round(_hero.Get(V.Fan1)).ToString("F0", CultureInfo.InvariantCulture)
                 : "—";
             float bw = Render.BigValue(g, big, "", _fHuge, _fBody, c, in_.X, in_.Y);
 
@@ -886,7 +1480,7 @@ namespace LegionApp
             Render.Text(g, "max " + s.FanMax.ToString("F0", CultureInfo.InvariantCulture) + " rpm",
                         _fTiny, Palette.Dim, in_.X, footerY);
             // Scaled against the firmware's own ceiling rather than an assumed max.
-            double? fanPct = rpm.HasValue ? (double?)(_ease.Get(V.Fan1) / s.FanMax * 100.0) : null;
+            double? fanPct = rpm.HasValue ? (double?)(_hero.Get(V.Fan1) / s.FanMax * 100.0) : null;
             float fanBarW = Math.Min(in_.Width, 320f * S);
             double fmax = s.FanMax;
             Render.SegmentBar(g, new RectangleF(in_.X, in_.Bottom - barH, fanBarW, barH), fanPct,
@@ -913,7 +1507,7 @@ namespace LegionApp
             float footerY = in_.Bottom - barH - lineH - 2f * S;
 
             string big = s.BattPct.HasValue
-                ? Math.Round(_ease.Get(V.Batt)).ToString("F0", CultureInfo.InvariantCulture)
+                ? Math.Round(_hero.Get(V.Batt)).ToString("F0", CultureInfo.InvariantCulture)
                 : "—";
             float bw = Render.BigValue(g, big, "%", _fHuge, _fBody, c, in_.X, in_.Y);
 
@@ -938,7 +1532,7 @@ namespace LegionApp
                         Palette.Health(s.BattHealthPct), in_.X, footerY);
             float battBarW = Math.Min(in_.Width, 320f * S);
             Render.SegmentBar(g, new RectangleF(in_.X, in_.Bottom - barH, battBarW, barH),
-                              _ease.Get(V.Batt), Palette.Battery, S);
+                              _hero.Get(V.Batt), Palette.Battery, S);
         }
 
         private void DrawGpuCard(Graphics g, RectangleF r, Snapshot s)
@@ -950,7 +1544,7 @@ namespace LegionApp
             // Radeon that is actually driving the display.
             bool dgpu = s.DgpuActive;
             double? load = dgpu ? s.DgpuUtil : (s.IgpuDisabled ? null : s.IgpuLoad);
-            double eased = dgpu ? _ease.Get(V.DgpuLoad) : _ease.Get(V.IgpuLoad);
+            double eased = dgpu ? _hero.Get(V.DgpuLoad) : _hero.Get(V.IgpuLoad);
             Color c = Palette.Load(load);
 
             float lineH = 15f * S;
@@ -1229,18 +1823,26 @@ namespace LegionApp
         {
             float S = _scale;
             RectangleF in_ = Render.Panel(g, r, "THROUGHPUT", Palette.Teal, _fChip, S, false);
-            float rowH = 17f * S;
-            float y = in_.Y;
             float labelW = 54f * S;
             float valueW = 82f * S;
             float sparkW = in_.Width - labelW - valueW;
 
-            IoRow(g, in_.X, y, labelW, sparkW, valueW, "NET ▼", h.NetRx, s.NetRx, Palette.Teal);
+            // Grow the three plots to fill whatever height this panel was given
+            // instead of drawing them at a fixed 17px and leaving the rest blank.
+            // This is the panel that absorbs its column's surplus, so it is the one
+            // that has to be able to use it -- a taller trace here is genuinely
+            // more readable, which is why it was marked flexible in the first place.
+            float footerH = 20f * S;
+            float rowH = Math.Max(17f * S, (in_.Height - footerH) / 3f);
+            float plotH = Math.Max(12f * S, rowH - 5f * S);
+            float y = in_.Y;
+
+            IoRow(g, in_.X, y, labelW, sparkW, valueW, "NET ▼", h.NetRx, s.NetRx, Palette.Teal, plotH);
             y += rowH;
-            IoRow(g, in_.X, y, labelW, sparkW, valueW, "NET ▲", h.NetTx, s.NetTx, Palette.Blue);
+            IoRow(g, in_.X, y, labelW, sparkW, valueW, "NET ▲", h.NetTx, s.NetTx, Palette.Blue, plotH);
             y += rowH;
             double? rw = (s.DiskRead ?? 0) + (s.DiskWrite ?? 0);
-            IoRow(g, in_.X, y, labelW, sparkW, valueW, "DISK", h.DiskRw, rw, Palette.Violet);
+            IoRow(g, in_.X, y, labelW, sparkW, valueW, "DISK", h.DiskRw, rw, Palette.Violet, plotH);
             y += rowH;
             Render.Text(g, "active " + Render.Opt(s.DiskActive, 0, "%") + "    SSD "
                         + Render.Opt(s.SsdTemp, 0, "°C"),
@@ -1248,11 +1850,12 @@ namespace LegionApp
         }
 
         private void IoRow(Graphics g, float x, float y, float labelW, float sparkW,
-                           float valueW, string label, Series series, double? now, Color c)
+                           float valueW, string label, Series series, double? now, Color c,
+                           float plotH)
         {
             float S = _scale;
             Render.Text(g, label, _fTiny, Palette.Dim, x, y);
-            var rect = new RectangleF(x + labelW, y + 2f * S, sparkW, 12f * S);
+            var rect = new RectangleF(x + labelW, y + 2f * S, sparkW, plotH);
             double[] vals = series.Recent(Math.Max(2, (int)sparkW));
             // Log scale: these rates span three or four orders of magnitude, and a
             // linear axis against the window peak flattens ordinary traffic into a
@@ -1332,6 +1935,8 @@ namespace LegionApp
                 _animTimer.Stop();
                 _animTimer.Dispose();
                 DisposeFonts();
+                DropChrome();
+                if (_fx != null) { _fx.Stop(); _fx.Dispose(); }
             }
             base.Dispose(disposing);
         }

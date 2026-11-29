@@ -33,7 +33,7 @@ machine, or cost more CPU than the thing it was measuring.
 ## What it costs
 
 <p align="center">
-  <img src="docs/metrics.svg" alt="0.01% CPU and 19 MB in the tray; 0.46% CPU and 120 MB with the dashboard open" width="880">
+  <img src="docs/metrics.svg" alt="~0.02% CPU and ~26 MB in the tray; 0.2-0.4% CPU and ~117 MB with the dashboard open" width="880">
 </p>
 
 The window is a view, not the program. Close it and the app keeps running in the
@@ -43,13 +43,16 @@ priority on the efficiency cores. Memory is handed back to Windows a few seconds
 later, once the heap has been compacted. Re-open it and everything comes straight
 back.
 
-**About those numbers.** They were measured on my machine, at a 1700×960 window,
-with nothing else going on — not a guarantee, and yours will differ. The
-dashboard paints every pixel on the CPU, so its cost scales with the window's
-area and climbs when the machine is already busy; on a bigger window or under
-load you should expect to see more than 0.36%. The tray figure is the stable
-one, and it is the one that matters, because that is where the app sits ~99% of
-the time.
+**About those numbers.** They were measured on my machine, at the default 1550×930
+window, with nothing else going on — not a guarantee, and yours will differ.
+The dashboard paints every pixel on the CPU, so its cost scales with the
+window's area and climbs when the machine is already busy; on a larger window
+or under load, expect more. The tray figure is the stable one, and it is the
+one that matters, because that is where the app sits ~99% of the time.
+
+For the curious: of the dashboard's paint time, HISTORY costs the most (~21%,
+four live charts), then THERMAL (~17%); the other five panels sit between 9%
+and 15% each. No single box dominates.
 
 ## How it works
 
@@ -67,11 +70,9 @@ front ends stay honest about what a number means.
 
 - Windows 11 (developed on 24H2)
 - Nothing to install for the runtime — it uses the .NET Framework already in Windows
-- **Optional:** [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
-  running with its web server on, for true CPU die temperature. Without it the app
-  falls back to the Lenovo EC sensor and says so on screen.
-- **Optional:** a one-time elevated setup (`windows-helper/setup-helper.ps1`) for
-  fan RPM and Lenovo power-mode data.
+- **Optional:** a one-time elevated setup for fan RPM, EC temperatures and the
+  Fn+Q power mode. Lenovo's WMI refuses standard users, so a small helper runs as
+  SYSTEM — started on demand, and it exits two minutes after the app stops asking.
 
 ## Build and install
 
@@ -81,6 +82,17 @@ ships inside Windows. From WSL:
 ```bash
 ./collector/build.sh && ./app/build.sh
 powershell.exe -ExecutionPolicy Bypass -File "$(wslpath -w app/install-app.ps1)" -SourceDir "$(wslpath -w app/bin)" -Startup
+```
+
+For the Lenovo sensors, build the helper and install it once from an **admin**
+PowerShell:
+
+```bash
+./windows-helper/build.sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows-helper\setup-helper.ps1
 ```
 
 Then hit Start and type *Legion Vitals*. Drop `-Startup` if you would rather it not
@@ -111,7 +123,5 @@ wrong on mine" are all useful.
 
 ## Credits
 
-CPU die temperature comes from
-[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
-(MPL-2.0). The Lenovo WMI interfaces were mapped with help from
+The Lenovo WMI interfaces were mapped with help from
 [LenovoLegionToolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit).
