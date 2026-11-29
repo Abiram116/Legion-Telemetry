@@ -948,7 +948,11 @@ namespace LegionApp
             // Cleared here and set by DrawProcs. Assigned directly rather than
             // published at the end of OnPaint, because the wide-layout branch
             // returns early and would skip it.
-            ProcsVisible = false;
+            // Only a FULL repaint may conclude the panel is not on screen. The
+            // animation frames repaint just the hero row (or the LIVE marker)
+            // and skip TOP PROCESSES entirely; resetting here on those made the
+            // app tell the collector "procs 0" every second, emptying the list.
+            if (_clip.Contains(ClientRectangle)) ProcsVisible = false;
 
             Snapshot s;
             History h;
